@@ -1,11 +1,17 @@
-// gretls - encrypted L3 transport (TLS 1.3 over TCP) used as the underlay for a GRE tunnel.
+// gretls - encrypted L3 transport (TLS 1.3 over TCP) used as the underlay for GRE tunnels.
+//
+// One process runs every tunnel found in a config directory (one *.conf per tunnel)
+// and reloads them on SIGHUP: only added / changed / removed tunnels are touched.
 //
 // Wire format inside TLS: [2 bytes big-endian length][IP packet]   (length 0 = keepalive)
 // Client hello after TLS handshake: sha256("gretls-auth:"+psk) (32 bytes) + session id (8 bytes)
 // Server answers "OK" on success, otherwise it behaves like a plain nginx web server.
+// Several server tunnels can share one TCP port: the PSK selects the tunnel.
 //
-// Packets are spread over N parallel TLS connections by inner-flow hash (GRE is parsed),
-// so a single flow keeps its order while many flows use all links and CPU cores.
+// Packets are spread over N parallel TLS links by inner-flow hash (GRE is parsed).
+// Links that stop receiving (keepalive every 2s) or whose queue fills up are skipped,
+// dead links are dropped after 10s, and client links are renewed periodically
+// (make-before-break) because long-lived busy TLS flows get throttled on some networks.
 package main
 
 import (
@@ -23,12 +29,14 @@ import (
 	"fmt"
 	"io"
 	"log"
+	mrand "math/rand"
 	"net"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,35 +47,42 @@ import (
 )
 
 const (
-	version    = "1.0.0"
-	tunsetiff  = 0x400454ca
-	iffTun     = 0x0001
-	iffNoPi    = 0x1000
-	pingEvery  = 10 * time.Second
-	deadAfter  = 45 * time.Second
-	queueLen   = 1024
-	ioBufSize  = 256 << 10
-	maxLinks   = 64
-	helloLen   = 40
-	authPrefix = "gretls-auth:"
+	version     = "1.1.0"
+	tunsetiff   = 0x400454ca
+	iffTun      = 0x0001
+	iffNoPi     = 0x1000
+	pingEvery   = 2 * time.Second
+	deadAfter   = 10 * time.Second
+	staleAfter  = int64(7 * time.Second)
+	queueLen    = 512
+	ioBufSize   = 256 << 10
+	maxLinks    = 64
+	helloLen    = 40
+	authPrefix  = "gretls-auth:"
+	drainDelay  = 3 * time.Second
+	statusEvery = 2 * time.Second
 )
 
-// ---------------------------------------------------------------- config
+// replaced in tests
+var (
+	openDev      = openRealDev
+	runHooks     = true
+	lifetimeUnit = time.Minute
+)
+
+// ================================================================= config
 
 type config struct {
+	ID                                            string
 	Mode, Listen, Server, SNI, Cert, Key, FP, PSK string
 	Tun, Addr, Up, Down, Status                   string
-	Conns, MTU                                    int
+	Conns, MTU, Lifetime                          int
+	Enabled                                       bool
 }
 
-func loadConfig(path string) (*config, error) {
-	c := &config{Conns: 4, MTU: 9000, Tun: "gtls0"}
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
+func parseConfig(id string, data []byte) (*config, error) {
+	c := &config{ID: id, Conns: 4, MTU: 9000, Tun: "gtls" + id, Lifetime: 10, Enabled: true}
+	sc := bufio.NewScanner(strings.NewReader(string(data)))
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" || line[0] == '#' {
@@ -110,10 +125,11 @@ func loadConfig(path string) (*config, error) {
 			c.Conns, _ = strconv.Atoi(v)
 		case "MTU":
 			c.MTU, _ = strconv.Atoi(v)
+		case "LIFETIME":
+			c.Lifetime, _ = strconv.Atoi(v)
+		case "ENABLED":
+			c.Enabled = !(v == "no" || v == "0" || v == "false")
 		}
-	}
-	if err := sc.Err(); err != nil {
-		return nil, err
 	}
 	if c.Mode != "server" && c.Mode != "client" {
 		return nil, errors.New("MODE must be server or client")
@@ -130,6 +146,9 @@ func loadConfig(path string) (*config, error) {
 	if c.Conns > 32 {
 		c.Conns = 32
 	}
+	if c.Lifetime < 0 {
+		c.Lifetime = 0
+	}
 	if c.Mode == "server" && (c.Listen == "" || c.Cert == "" || c.Key == "") {
 		return nil, errors.New("server needs LISTEN, CERT and KEY")
 	}
@@ -139,11 +158,12 @@ func loadConfig(path string) (*config, error) {
 	return c, nil
 }
 
-// ---------------------------------------------------------------- packet device
+// ================================================================= packet device
 
 type packetDev interface {
 	Read(b []byte) (int, error)
 	Write(b []byte) (int, error)
+	Close() error
 }
 
 func openTun(name string) (*os.File, error) {
@@ -173,7 +193,11 @@ func run(args ...string) error {
 	return nil
 }
 
-func configureTun(c *config) error {
+func openRealDev(c *config) (packetDev, error) {
+	f, err := openTun(c.Tun)
+	if err != nil {
+		return nil, err
+	}
 	steps := [][]string{
 		{"ip", "addr", "flush", "dev", c.Tun},
 		{"ip", "link", "set", "dev", c.Tun, "mtu", strconv.Itoa(c.MTU), "txqueuelen", "10000"},
@@ -182,41 +206,14 @@ func configureTun(c *config) error {
 	}
 	for _, s := range steps {
 		if err := run(s...); err != nil {
-			return err
+			f.Close()
+			return nil, err
 		}
 	}
-	return nil
+	return f, nil
 }
 
-func hook(path, name string) {
-	if path == "" {
-		return
-	}
-	if _, err := os.Stat(path); err != nil {
-		return
-	}
-	if err := run("/bin/sh", path); err != nil {
-		log.Printf("%s hook failed: %v", name, err)
-	} else {
-		log.Printf("%s hook done", name)
-	}
-}
-
-// ---------------------------------------------------------------- buffers & stats
-
-var (
-	bufSize int
-	bufPool = sync.Pool{New: func() any { b := make([]byte, bufSize); return &b }}
-
-	statRx, statTx, statDrop atomic.Uint64
-)
-
-type pkt struct {
-	b *[]byte
-	n int
-}
-
-// ---------------------------------------------------------------- flow hash
+// ================================================================= flow hash
 
 func fnv(h uint32, b []byte) uint32 {
 	for _, x := range b {
@@ -282,18 +279,63 @@ func hashIP(p []byte, depth int) uint32 {
 	return seed
 }
 
-// ---------------------------------------------------------------- links
+// ================================================================= tunnel
 
-type link struct {
-	conn net.Conn
-	out  chan pkt
-	done chan struct{}
-	once sync.Once
-	peer string
+type pkt struct {
+	b *[]byte
+	n int
 }
 
-func newLink(c net.Conn) *link {
-	return &link{conn: c, out: make(chan pkt, queueLen), done: make(chan struct{}), peer: c.RemoteAddr().String()}
+type tunnel struct {
+	id     string
+	cfg    *config
+	hash   string
+	auth   []byte
+	dev    packetDev
+	pool   *pool
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+
+	bufSize int
+	bufs    sync.Pool
+
+	rx, tx, drops, reconnects atomic.Uint64
+	started                   int64
+
+	tlsCert *tls.Certificate // server mode
+}
+
+func (t *tunnel) logf(f string, a ...any) { log.Printf("[t%s] "+f, append([]any{t.id}, a...)...) }
+
+func (t *tunnel) getBuf() *[]byte  { return t.bufs.Get().(*[]byte) }
+func (t *tunnel) putBuf(b *[]byte) { t.bufs.Put(b) }
+
+func newTunnel(c *config, hash string) *tunnel {
+	t := &tunnel{id: c.ID, cfg: c, hash: hash, auth: authToken(c.PSK), bufSize: c.MTU + 256, started: time.Now().Unix()}
+	t.bufs.New = func() any { b := make([]byte, t.bufSize); return &b }
+	t.ctx, t.cancel = context.WithCancel(context.Background())
+	t.pool = newPool(t)
+	return t
+}
+
+// ----------------------------------------------------------------- links
+
+type link struct {
+	t        *tunnel
+	conn     net.Conn
+	out      chan pkt
+	done     chan struct{}
+	once     sync.Once
+	peer     string
+	lastRecv atomic.Int64
+	draining atomic.Bool
+}
+
+func newLink(t *tunnel, c net.Conn) *link {
+	l := &link{t: t, conn: c, out: make(chan pkt, queueLen), done: make(chan struct{}), peer: c.RemoteAddr().String()}
+	l.lastRecv.Store(time.Now().UnixNano())
+	return l
 }
 
 func (l *link) close() {
@@ -303,8 +345,13 @@ func (l *link) close() {
 	})
 }
 
+func (l *link) healthy(now int64) bool {
+	return !l.draining.Load() && now-l.lastRecv.Load() < staleAfter && len(l.out) < queueLen*3/4
+}
+
 func (l *link) writer() {
 	defer l.close()
+	t := l.t
 	bw := bufio.NewWriterSize(l.conn, ioBufSize)
 	tick := time.NewTicker(pingEvery)
 	defer tick.Stop()
@@ -313,8 +360,8 @@ func (l *link) writer() {
 		binary.BigEndian.PutUint16(hdr[:], uint16(pk.n))
 		bw.Write(hdr[:])
 		_, err := bw.Write((*pk.b)[:pk.n])
-		statTx.Add(uint64(pk.n))
-		bufPool.Put(pk.b)
+		t.tx.Add(uint64(pk.n))
+		t.putBuf(pk.b)
 		return err
 	}
 	flush := func() error {
@@ -353,55 +400,59 @@ func (l *link) writer() {
 	}
 }
 
-func (l *link) reader(dev packetDev) error {
+func (l *link) reader() error {
 	defer l.close()
+	t := l.t
 	br := bufio.NewReaderSize(l.conn, ioBufSize)
 	var hdr [2]byte
 	var last time.Time
 	var wrErrs int
+	l.conn.SetReadDeadline(time.Now().Add(deadAfter))
 	for {
-		now := time.Now()
-		if now.Sub(last) > time.Second {
-			l.conn.SetReadDeadline(now.Add(deadAfter))
-			last = now
-		}
 		if _, err := io.ReadFull(br, hdr[:]); err != nil {
 			return err
+		}
+		now := time.Now()
+		if now.Sub(last) > 250*time.Millisecond {
+			l.conn.SetReadDeadline(now.Add(deadAfter))
+			l.lastRecv.Store(now.UnixNano())
+			last = now
 		}
 		n := int(binary.BigEndian.Uint16(hdr[:]))
 		if n == 0 {
 			continue
 		}
-		if n > bufSize {
-			return fmt.Errorf("frame too large (%d > %d) - MTU mismatch between servers?", n, bufSize)
+		if n > t.bufSize {
+			return fmt.Errorf("frame too large (%d > %d) - MTU mismatch between servers?", n, t.bufSize)
 		}
-		bp := bufPool.Get().(*[]byte)
+		bp := t.getBuf()
 		if _, err := io.ReadFull(br, (*bp)[:n]); err != nil {
-			bufPool.Put(bp)
+			t.putBuf(bp)
 			return err
 		}
-		if _, err := dev.Write((*bp)[:n]); err != nil {
+		if _, err := t.dev.Write((*bp)[:n]); err != nil {
 			wrErrs++
 			if wrErrs < 5 {
-				log.Printf("tun write: %v", err)
+				t.logf("tun write: %v", err)
 			}
 		}
-		statRx.Add(uint64(n))
-		bufPool.Put(bp)
+		t.rx.Add(uint64(n))
+		t.putBuf(bp)
 	}
 }
 
-// ---------------------------------------------------------------- pool
+// ----------------------------------------------------------------- pool
 
 type pool struct {
+	t     *tunnel
 	mu    sync.Mutex
 	links []*link
 	snap  atomic.Pointer[[]*link]
 	sid   [8]byte
 }
 
-func newPool() *pool {
-	p := &pool{}
+func newPool(t *tunnel) *pool {
+	p := &pool{t: t}
 	p.publish()
 	return p
 }
@@ -427,7 +478,7 @@ func (p *pool) attach(sid [8]byte, l *link) bool {
 			go o.close()
 		}
 		if p.sid != ([8]byte{}) {
-			log.Printf("new client session %x replaces old session %x", sid, p.sid)
+			p.t.logf("new client session %x replaces old session %x", sid, p.sid)
 		}
 		p.links = nil
 		p.sid = sid
@@ -452,35 +503,80 @@ func (p *pool) remove(l *link) {
 	p.mu.Unlock()
 }
 
+func (p *pool) closeAll() {
+	p.mu.Lock()
+	ls := p.links
+	p.links = nil
+	p.publish()
+	p.mu.Unlock()
+	for _, l := range ls {
+		l.close()
+	}
+}
+
 func (p *pool) count() int { return len(*p.snap.Load()) }
 
-func devReader(dev packetDev, p *pool) error {
-	for {
-		bp := bufPool.Get().(*[]byte)
-		n, err := dev.Read(*bp)
-		if err != nil {
-			bufPool.Put(bp)
-			return err
+func (p *pool) healthyCount() int {
+	now := time.Now().UnixNano()
+	n := 0
+	for _, l := range *p.snap.Load() {
+		if l.healthy(now) {
+			n++
 		}
-		ls := *p.snap.Load()
-		if n == 0 || len(ls) == 0 {
-			bufPool.Put(bp)
-			if n > 0 {
-				statDrop.Add(1)
+	}
+	return n
+}
+
+// pick chooses the link for a flow: the hashed link if healthy, else the next healthy one.
+func (p *pool) pick(h uint32) *link {
+	ls := *p.snap.Load()
+	n := len(ls)
+	if n == 0 {
+		return nil
+	}
+	idx := int(h % uint32(n))
+	now := time.Now().UnixNano()
+	for k := 0; k < n; k++ {
+		l := ls[(idx+k)%n]
+		if l.healthy(now) {
+			return l
+		}
+	}
+	return ls[idx] // nothing healthy: keep trying the hashed one
+}
+
+func (t *tunnel) devReader() {
+	defer t.wg.Done()
+	for {
+		bp := t.getBuf()
+		n, err := t.dev.Read(*bp)
+		if err != nil {
+			t.putBuf(bp)
+			if t.ctx.Err() == nil {
+				t.logf("device read: %v", err)
 			}
+			return
+		}
+		if n == 0 {
+			t.putBuf(bp)
 			continue
 		}
-		l := ls[hashIP((*bp)[:n], 0)%uint32(len(ls))]
+		l := t.pool.pick(hashIP((*bp)[:n], 0))
+		if l == nil {
+			t.putBuf(bp)
+			t.drops.Add(1)
+			continue
+		}
 		select {
 		case l.out <- pkt{bp, n}:
 		default:
-			bufPool.Put(bp)
-			statDrop.Add(1)
+			t.putBuf(bp)
+			t.drops.Add(1)
 		}
 	}
 }
 
-// ---------------------------------------------------------------- auth helpers
+// ================================================================= auth helpers
 
 func authToken(psk string) []byte {
 	s := sha256.Sum256([]byte(authPrefix + psk))
@@ -511,43 +607,76 @@ func fakeHTTP(c net.Conn, got []byte) {
 	c.Close()
 }
 
-// ---------------------------------------------------------------- server
-
-func serverTLS(c *config) (*tls.Config, error) {
-	cert, err := tls.LoadX509KeyPair(c.Cert, c.Key)
-	if err != nil {
-		return nil, err
+func cleanErr(err error) string {
+	if err == nil {
+		return "closed"
 	}
-	return &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		MinVersion:   tls.VersionTLS13,
-		NextProtos:   []string{"http/1.1"},
-	}, nil
+	if errors.Is(err, io.EOF) {
+		return "closed by peer"
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return "no data for 10s (link stalled)"
+	}
+	return err.Error()
 }
 
-func runServer(c *config, tcfg *tls.Config, dev packetDev, p *pool, ln net.Listener) error {
-	auth := authToken(c.PSK)
-	log.Printf("server listening on %s", ln.Addr())
+// ================================================================= shared listeners (server)
+
+type listener struct {
+	addr    string
+	ln      net.Listener
+	mu      sync.RWMutex
+	tunnels map[string]*tunnel
+	tlsCfg  *tls.Config
+}
+
+func (s *listener) snapshot() []*tunnel {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ts := make([]*tunnel, 0, len(s.tunnels))
+	for _, t := range s.tunnels {
+		ts = append(ts, t)
+	}
+	sort.Slice(ts, func(i, j int) bool { return ts[i].id < ts[j].id })
+	return ts
+}
+
+func (s *listener) getCert(hi *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	ts := s.snapshot()
+	if len(ts) == 0 {
+		return nil, errors.New("no tunnel")
+	}
+	for _, t := range ts {
+		if t.cfg.SNI != "" && strings.EqualFold(t.cfg.SNI, hi.ServerName) {
+			return t.tlsCert, nil
+		}
+	}
+	return ts[0].tlsCert, nil
+}
+
+func (s *listener) serve() {
 	for {
-		raw, err := ln.Accept()
+		raw, err := s.ln.Accept()
 		if err != nil {
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
 				continue
 			}
-			return err
+			return
 		}
-		go serveConn(raw, tcfg, auth, dev, p)
+		go s.handle(raw)
 	}
 }
 
-func serveConn(raw net.Conn, tcfg *tls.Config, auth []byte, dev packetDev, p *pool) {
+func (s *listener) handle(raw net.Conn) {
 	tuneTCP(raw)
-	c := tls.Server(raw, tcfg)
+	c := tls.Server(raw, s.tlsCfg)
 	c.SetDeadline(time.Now().Add(15 * time.Second))
 	if err := c.Handshake(); err != nil {
 		raw.Close()
 		return
 	}
+	cands := s.snapshot()
 	var hello [helloLen]byte
 	got := 0
 	for got < helloLen {
@@ -557,14 +686,28 @@ func serveConn(raw net.Conn, tcfg *tls.Config, auth []byte, dev packetDev, p *po
 		if k > 32 {
 			k = 32
 		}
-		if k > 0 && subtle.ConstantTimeCompare(hello[:k], auth[:k]) != 1 {
-			fakeHTTP(c, hello[:got])
-			return
+		if k > 0 {
+			keep := cands[:0]
+			for _, t := range cands {
+				if subtle.ConstantTimeCompare(hello[:k], t.auth[:k]) == 1 {
+					keep = append(keep, t)
+				}
+			}
+			cands = keep
+			if len(cands) == 0 {
+				fakeHTTP(c, hello[:got])
+				return
+			}
 		}
 		if err != nil {
 			c.Close()
 			return
 		}
+	}
+	t := cands[0]
+	if t.ctx.Err() != nil {
+		c.Close()
+		return
 	}
 	if _, err := c.Write([]byte("OK")); err != nil {
 		c.Close()
@@ -573,19 +716,21 @@ func serveConn(raw net.Conn, tcfg *tls.Config, auth []byte, dev packetDev, p *po
 	c.SetDeadline(time.Time{})
 	var sid [8]byte
 	copy(sid[:], hello[32:])
-	l := newLink(c)
-	if !p.attach(sid, l) {
+	l := newLink(t, c)
+	if !t.pool.attach(sid, l) {
 		c.Close()
 		return
 	}
-	log.Printf("link up from %s (session %x, links=%d)", l.peer, sid, p.count())
+	t.logf("link up from %s (links=%d)", l.peer, t.pool.count())
 	go l.writer()
-	err := l.reader(dev)
-	p.remove(l)
-	log.Printf("link down from %s: %v (links=%d)", l.peer, cleanErr(err), p.count())
+	err := l.reader()
+	t.pool.remove(l)
+	if t.ctx.Err() == nil {
+		t.logf("link from %s ended: %s (links=%d)", l.peer, cleanErr(err), t.pool.count())
+	}
 }
 
-// ---------------------------------------------------------------- client
+// ================================================================= client
 
 func clientTLS(c *config) *tls.Config {
 	fp := c.FP
@@ -607,99 +752,344 @@ func clientTLS(c *config) *tls.Config {
 	}
 }
 
-func runClient(c *config, tcfg *tls.Config, dev packetDev, p *pool) {
+func (t *tunnel) runClient() {
 	var sid [8]byte
 	rand.Read(sid[:])
-	auth := authToken(c.PSK)
-	hello := append(append([]byte{}, auth...), sid[:]...)
-	log.Printf("client session %x, %d parallel TLS links to %s (sni=%s)", sid, c.Conns, c.Server, c.SNI)
-	for i := 0; i < c.Conns; i++ {
-		go clientLoop(i+1, c, tcfg, hello, dev, p)
-		time.Sleep(150 * time.Millisecond)
+	hello := append(append([]byte{}, t.auth...), sid[:]...)
+	tcfg := clientTLS(t.cfg)
+	renew := "off"
+	if t.cfg.Lifetime > 0 {
+		renew = fmt.Sprintf("~%d min", t.cfg.Lifetime)
 	}
-}
-
-func clientLoop(id int, c *config, tcfg *tls.Config, hello []byte, dev packetDev, p *pool) {
-	backoff := time.Second
-	for {
-		start := time.Now()
-		err := clientOnce(id, c, tcfg, hello, dev, p)
-		log.Printf("link #%d down: %v (links=%d)", id, cleanErr(err), p.count())
-		if time.Since(start) > 30*time.Second {
-			backoff = time.Second
-		}
-		time.Sleep(backoff)
-		if backoff < 15*time.Second {
-			backoff *= 2
+	t.logf("client: %d parallel TLS links to %s (sni=%s, link renew %s)", t.cfg.Conns, t.cfg.Server, t.cfg.SNI, renew)
+	for i := 0; i < t.cfg.Conns; i++ {
+		t.wg.Add(1)
+		go t.clientLoop(i+1, tcfg, hello)
+		select {
+		case <-t.ctx.Done():
+			return
+		case <-time.After(150 * time.Millisecond):
 		}
 	}
 }
 
-func clientOnce(id int, c *config, tcfg *tls.Config, hello []byte, dev packetDev, p *pool) error {
+func (t *tunnel) lifetime() time.Duration {
+	if t.cfg.Lifetime <= 0 {
+		return 0
+	}
+	base := float64(t.cfg.Lifetime) * float64(lifetimeUnit)
+	return time.Duration(base * (0.75 + mrand.Float64()*0.5))
+}
+
+func (t *tunnel) clientLoop(id int, tcfg *tls.Config, hello []byte) {
+	defer t.wg.Done()
+	backoff := 500 * time.Millisecond
+	var prev *link
+	defer func() {
+		if prev != nil {
+			prev.close()
+		}
+	}()
+	for t.ctx.Err() == nil {
+		l, err := t.dial(tcfg, hello)
+		if err != nil {
+			if t.ctx.Err() != nil {
+				return
+			}
+			t.logf("link #%d connect failed: %s", id, cleanErr(err))
+			select {
+			case <-t.ctx.Done():
+				return
+			case <-time.After(backoff):
+			}
+			if backoff < 8*time.Second {
+				backoff *= 2
+			}
+			continue
+		}
+		backoff = 500 * time.Millisecond
+		t.pool.add(l)
+		go l.writer()
+		readerDone := make(chan error, 1)
+		go func() { readerDone <- l.reader() }()
+		if prev != nil { // make-before-break: retire the old link after the new one is up
+			old := prev
+			old.draining.Store(true)
+			time.AfterFunc(drainDelay, func() { old.close() })
+			prev = nil
+		} else {
+			t.logf("link #%d up (links=%d)", id, t.pool.count())
+		}
+
+		var renewC <-chan time.Time
+		var tm *time.Timer
+		if lt := t.lifetime(); lt > 0 {
+			tm = time.NewTimer(lt)
+			renewC = tm.C
+		}
+		select {
+		case <-t.ctx.Done():
+			l.close()
+			<-readerDone
+			t.pool.remove(l)
+		case err := <-readerDone:
+			t.pool.remove(l)
+			if t.ctx.Err() == nil {
+				t.reconnects.Add(1)
+				t.logf("link #%d down: %s (links=%d)", id, cleanErr(err), t.pool.count())
+			}
+		case <-renewC:
+			prev = l
+			go func(l *link, ch chan error) { <-ch; t.pool.remove(l) }(l, readerDone)
+		}
+		if tm != nil {
+			tm.Stop()
+		}
+	}
+}
+
+func (t *tunnel) dial(tcfg *tls.Config, hello []byte) (*link, error) {
 	d := net.Dialer{Timeout: 10 * time.Second, KeepAlive: 15 * time.Second}
-	raw, err := d.Dial("tcp", c.Server)
+	ctx, cancel := context.WithTimeout(t.ctx, 15*time.Second)
+	defer cancel()
+	raw, err := d.DialContext(ctx, "tcp", t.cfg.Server)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	tuneTCP(raw)
 	tc := tls.Client(raw, tcfg)
 	tc.SetDeadline(time.Now().Add(15 * time.Second))
-	if err := tc.Handshake(); err != nil {
+	if err := tc.HandshakeContext(ctx); err != nil {
 		raw.Close()
-		return fmt.Errorf("tls handshake: %w", err)
+		return nil, fmt.Errorf("tls handshake: %w", err)
 	}
 	if _, err := tc.Write(hello); err != nil {
 		tc.Close()
-		return err
+		return nil, err
 	}
 	var ok [2]byte
 	if _, err := io.ReadFull(tc, ok[:]); err != nil || string(ok[:]) != "OK" {
 		tc.Close()
-		return errors.New("authentication rejected - token/PSK does not match the foreign server")
+		return nil, errors.New("authentication rejected - token/PSK does not match the other server")
 	}
 	tc.SetDeadline(time.Time{})
-	l := newLink(tc)
-	p.add(l)
-	log.Printf("link #%d up (links=%d)", id, p.count())
-	go l.writer()
-	err = l.reader(dev)
-	p.remove(l)
-	return err
+	return newLink(t, tc), nil
 }
 
-func cleanErr(err error) string {
-	if err == nil {
-		return "closed"
-	}
-	if errors.Is(err, io.EOF) {
-		return "closed by peer"
-	}
-	return err.Error()
-}
+// ================================================================= status
 
-// ---------------------------------------------------------------- status
-
-func statusLoop(path, mode string, p *pool) {
+func (t *tunnel) statusLoop() {
+	defer t.wg.Done()
+	path := t.cfg.Status
 	if path == "" {
 		return
 	}
 	os.MkdirAll(filepath.Dir(path), 0755)
-	started := time.Now().Unix()
 	for {
-		s := fmt.Sprintf("mode=%s\nlinks=%d\nrx=%d\ntx=%d\ndrops=%d\nstarted=%d\nupdated=%d\n",
-			mode, p.count(), statRx.Load(), statTx.Load(), statDrop.Load(), started, time.Now().Unix())
+		s := fmt.Sprintf("mode=%s\nlinks=%d\nhealthy=%d\nrx=%d\ntx=%d\ndrops=%d\nreconnects=%d\nstarted=%d\nupdated=%d\n",
+			t.cfg.Mode, t.pool.count(), t.pool.healthyCount(), t.rx.Load(), t.tx.Load(), t.drops.Load(),
+			t.reconnects.Load(), t.started, time.Now().Unix())
 		tmp := path + ".tmp"
 		if os.WriteFile(tmp, []byte(s), 0644) == nil {
 			os.Rename(tmp, path)
 		}
-		time.Sleep(2 * time.Second)
+		select {
+		case <-t.ctx.Done():
+			os.Remove(path)
+			return
+		case <-time.After(statusEvery):
+		}
 	}
 }
 
-// ---------------------------------------------------------------- main
+// ================================================================= manager
+
+type manager struct {
+	mu        sync.Mutex
+	dir       string
+	files     []string
+	tunnels   map[string]*tunnel
+	listeners map[string]*listener
+}
+
+func newManager() *manager {
+	return &manager{tunnels: map[string]*tunnel{}, listeners: map[string]*listener{}}
+}
+
+func hook(t *tunnel, path, name string) {
+	if path == "" || !runHooks {
+		return
+	}
+	if _, err := os.Stat(path); err != nil {
+		return
+	}
+	if err := run("/bin/sh", path); err != nil {
+		t.logf("%s hook failed: %v", name, err)
+	}
+}
+
+func (m *manager) attachListener(t *tunnel) error {
+	cert, err := tls.LoadX509KeyPair(t.cfg.Cert, t.cfg.Key)
+	if err != nil {
+		return fmt.Errorf("certificate: %w", err)
+	}
+	t.tlsCert = &cert
+	s := m.listeners[t.cfg.Listen]
+	if s == nil {
+		lc := net.ListenConfig{KeepAlive: 15 * time.Second}
+		ln, err := lc.Listen(context.Background(), "tcp", t.cfg.Listen)
+		if err != nil {
+			return fmt.Errorf("listen %s: %w", t.cfg.Listen, err)
+		}
+		s = &listener{addr: t.cfg.Listen, ln: ln, tunnels: map[string]*tunnel{}}
+		s.tlsCfg = &tls.Config{GetCertificate: s.getCert, MinVersion: tls.VersionTLS13, NextProtos: []string{"http/1.1"}}
+		m.listeners[t.cfg.Listen] = s
+		go s.serve()
+		log.Printf("listening on %s", ln.Addr())
+	}
+	s.mu.Lock()
+	s.tunnels[t.id] = t
+	s.mu.Unlock()
+	return nil
+}
+
+func (m *manager) detachListener(t *tunnel) {
+	s := m.listeners[t.cfg.Listen]
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	delete(s.tunnels, t.id)
+	empty := len(s.tunnels) == 0
+	s.mu.Unlock()
+	if empty {
+		s.ln.Close()
+		delete(m.listeners, t.cfg.Listen)
+		log.Printf("listener %s closed", t.cfg.Listen)
+	}
+}
+
+func (m *manager) start(c *config, hash string) error {
+	t := newTunnel(c, hash)
+	dev, err := openDev(c)
+	if err != nil {
+		return err
+	}
+	t.dev = dev
+	if c.Mode == "server" {
+		if err := m.attachListener(t); err != nil {
+			dev.Close()
+			return err
+		}
+	}
+	hook(t, c.Up, "up")
+	m.tunnels[c.ID] = t
+	t.wg.Add(2)
+	go t.devReader()
+	go t.statusLoop()
+	if c.Mode == "client" {
+		go t.runClient()
+	}
+	t.logf("started: mode=%s tun=%s addr=%s mtu=%d", c.Mode, c.Tun, c.Addr, c.MTU)
+	return nil
+}
+
+func (m *manager) stop(t *tunnel) {
+	t.cancel()
+	if t.cfg.Mode == "server" {
+		m.detachListener(t)
+	}
+	t.pool.closeAll()
+	t.dev.Close()
+	done := make(chan struct{})
+	go func() { t.wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.logf("stop: timeout waiting for goroutines")
+	}
+	hook(t, t.cfg.Down, "down")
+	delete(m.tunnels, t.id)
+	t.logf("stopped")
+}
+
+type confFile struct {
+	cfg  *config
+	hash string
+}
+
+func (m *manager) scan() map[string]confFile {
+	paths := append([]string{}, m.files...)
+	if m.dir != "" {
+		g, _ := filepath.Glob(filepath.Join(m.dir, "*.conf"))
+		paths = append(paths, g...)
+	}
+	out := map[string]confFile{}
+	for _, p := range paths {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			log.Printf("read %s: %v", p, err)
+			continue
+		}
+		id := strings.TrimSuffix(filepath.Base(p), ".conf")
+		c, err := parseConfig(id, data)
+		if err != nil {
+			log.Printf("[t%s] config error: %v", id, err)
+			continue
+		}
+		if !c.Enabled {
+			continue
+		}
+		h := sha256.Sum256(data)
+		out[id] = confFile{c, hex.EncodeToString(h[:])}
+	}
+	return out
+}
+
+func (m *manager) reload() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	want := m.scan()
+	for id, t := range m.tunnels {
+		if cf, ok := want[id]; !ok || cf.hash != t.hash {
+			m.stop(t)
+		}
+	}
+	ids := make([]string, 0, len(want))
+	for id := range want {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		if _, running := m.tunnels[id]; running {
+			continue
+		}
+		if err := m.start(want[id].cfg, want[id].hash); err != nil {
+			log.Printf("[t%s] start failed: %v", id, err)
+		}
+	}
+	log.Printf("running tunnels: %d", len(m.tunnels))
+}
+
+func (m *manager) stopAll() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, t := range m.tunnels {
+		m.stop(t)
+	}
+}
+
+// ================================================================= main
+
+type multiFlag []string
+
+func (f *multiFlag) String() string     { return strings.Join(*f, ",") }
+func (f *multiFlag) Set(v string) error { *f = append(*f, v); return nil }
 
 func main() {
-	cfgPath := flag.String("config", "", "config file")
+	var files multiFlag
+	flag.Var(&files, "config", "tunnel config file (repeatable)")
+	dir := flag.String("dir", "", "directory with tunnel *.conf files (reloaded on SIGHUP)")
 	showVer := flag.Bool("version", false, "print version")
 	flag.Parse()
 	if *showVer {
@@ -707,60 +1097,27 @@ func main() {
 		return
 	}
 	log.SetFlags(0)
-	if *cfgPath == "" {
-		fmt.Fprintln(os.Stderr, "usage: gretls -config /etc/gretls/1.conf")
+	if len(files) == 0 && *dir == "" {
+		fmt.Fprintln(os.Stderr, "usage: gretls -dir /etc/gretls/tunnels   |   gretls -config /etc/gretls/tunnels/1.conf")
 		os.Exit(2)
 	}
-	c, err := loadConfig(*cfgPath)
-	if err != nil {
-		log.Fatalf("config: %v", err)
-	}
 	debug.SetGCPercent(200)
-	bufSize = c.MTU + 256
+	m := newManager()
+	m.dir = *dir
+	m.files = files
+	log.Printf("gretls %s starting", version)
+	m.reload()
 
-	var tcfgS *tls.Config
-	var ln net.Listener
-	if c.Mode == "server" {
-		if tcfgS, err = serverTLS(c); err != nil {
-			log.Fatalf("tls: %v", err)
+	sig := make(chan os.Signal, 4)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	for s := range sig {
+		if s == syscall.SIGHUP {
+			log.Printf("reload requested")
+			m.reload()
+			continue
 		}
-		lc := net.ListenConfig{KeepAlive: 15 * time.Second}
-		if ln, err = lc.Listen(context.Background(), "tcp", c.Listen); err != nil {
-			log.Fatalf("listen %s: %v", c.Listen, err)
-		}
-	}
-
-	tun, err := openTun(c.Tun)
-	if err != nil {
-		log.Fatalf("tun: %v", err)
-	}
-	if err := configureTun(c); err != nil {
-		log.Fatalf("tun config: %v", err)
-	}
-	log.Printf("gretls %s mode=%s tun=%s addr=%s mtu=%d", version, c.Mode, c.Tun, c.Addr, c.MTU)
-	hook(c.Up, "up")
-
-	p := newPool()
-	go statusLoop(c.Status, c.Mode, p)
-
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-	errc := make(chan error, 2)
-	go func() { errc <- devReader(tun, p) }()
-	if c.Mode == "server" {
-		go func() { errc <- runServer(c, tcfgS, tun, p, ln) }()
-	} else {
-		runClient(c, clientTLS(c), tun, p)
-	}
-	select {
-	case s := <-sig:
 		log.Printf("signal %v, shutting down", s)
-	case err := <-errc:
-		log.Printf("fatal: %v", err)
+		m.stopAll()
+		return
 	}
-	hook(c.Down, "down")
-	if c.Status != "" {
-		os.Remove(c.Status)
-	}
-	tun.Close()
 }
