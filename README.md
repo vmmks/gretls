@@ -38,3 +38,15 @@ After install: `gretls-menu`
 ```
 Xray (Iran) -> GRE 172.30.ID.1 -> TUN 10.250.ID.1 -> TLS 1.3 x N (TCP) -> other server
 ```
+
+## Beta (v1.2): SNI auto-rotation
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/vmmks/gretls/main/greinstall-beta.sh)
+```
+
+- The Iran server scans popular domains (real TLS handshake from Iran) and keeps the best 6, rescans every 24h
+- SNI switches on fixed Tehran-time slots (e.g. every 4h: 00-04, 04-08, ...), links renewed without traffic loss
+- In reverse mode the Iran server pushes the schedule to the foreign server inside the tunnel
+- Both servers get the same timezone (Asia/Tehran) and NTP time sync when the token is pasted
+- Existing tunnels: update both servers, then on Iran: Edit -> 7) SNI rotation -> turn on
