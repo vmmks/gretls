@@ -47,7 +47,7 @@ import (
 )
 
 const (
-	version     = "1.1.0"
+	version     = "1.2.0"
 	tunsetiff   = 0x400454ca
 	iffTun      = 0x0001
 	iffNoPi     = 0x1000
@@ -61,13 +61,28 @@ const (
 	authPrefix  = "gretls-auth:"
 	drainDelay  = 3 * time.Second
 	statusEvery = 2 * time.Second
+	ctrlMarker  = 0xFFFF // frame length value that announces a control frame
+	sidMagic0   = 0xC2   // session id bytes 6..7 = magic -> client understands control frames
+	sidMagic1   = 0x12
+	scanEvery   = 24 * time.Hour
 )
+
+// popular, normally unfiltered HTTPS hosts used as rotating SNI candidates
+var sniCandidates = []string{
+	"www.speedtest.net", "dl.google.com", "www.google.com", "www.microsoft.com", "learn.microsoft.com",
+	"update.microsoft.com", "download.windowsupdate.com", "www.apple.com", "swcdn.apple.com",
+	"cdn.jsdelivr.net", "s3.amazonaws.com", "aws.amazon.com", "www.cloudflare.com", "www.samsung.com",
+	"www.mozilla.org", "download.mozilla.org", "www.digitalocean.com", "www.oracle.com", "www.intel.com",
+	"www.nvidia.com", "www.amd.com", "www.adobe.com", "security.ubuntu.com", "www.ubuntu.com",
+	"github.com", "objects.githubusercontent.com", "www.bing.com", "www.yahoo.com",
+}
 
 // replaced in tests
 var (
 	openDev      = openRealDev
 	runHooks     = true
 	lifetimeUnit = time.Minute
+	slotUnit     = time.Hour
 )
 
 // ================================================================= config
@@ -78,10 +93,13 @@ type config struct {
 	Tun, Addr, Up, Down, Status                   string
 	Conns, MTU, Lifetime                          int
 	Enabled                                       bool
+	SNIScan                                       bool
+	SNIHours                                      int
+	SNIFile, SNITZ                                string
 }
 
 func parseConfig(id string, data []byte) (*config, error) {
-	c := &config{ID: id, Conns: 4, MTU: 9000, Tun: "gtls" + id, Lifetime: 10, Enabled: true}
+	c := &config{ID: id, Conns: 4, MTU: 9000, Tun: "gtls" + id, Lifetime: 10, Enabled: true, SNIHours: 4, SNITZ: "Asia/Tehran"}
 	sc := bufio.NewScanner(strings.NewReader(string(data)))
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
@@ -129,6 +147,12 @@ func parseConfig(id string, data []byte) (*config, error) {
 			c.Lifetime, _ = strconv.Atoi(v)
 		case "ENABLED":
 			c.Enabled = !(v == "no" || v == "0" || v == "false")
+		case "SNI_SCAN":
+			c.SNIScan = v == "yes" || v == "1" || v == "true"
+		case "SNI_HOURS":
+			c.SNIHours, _ = strconv.Atoi(v)
+		case "SNI_TZ":
+			c.SNITZ = v
 		}
 	}
 	if c.Mode != "server" && c.Mode != "client" {
@@ -148,6 +172,9 @@ func parseConfig(id string, data []byte) (*config, error) {
 	}
 	if c.Lifetime < 0 {
 		c.Lifetime = 0
+	}
+	if c.SNIHours < 1 {
+		c.SNIHours = 1
 	}
 	if c.Mode == "server" && (c.Listen == "" || c.Cert == "" || c.Key == "") {
 		return nil, errors.New("server needs LISTEN, CERT and KEY")
@@ -304,6 +331,12 @@ type tunnel struct {
 	started                   int64
 
 	tlsCert *tls.Certificate // server mode
+
+	sni     atomic.Pointer[sniState] // rotation list (own scan, file, or pushed by the server)
+	curSNI  atomic.Value             // string: SNI currently used for new client links
+	seenSNI atomic.Value             // string: SNI the client used (server side)
+	renewMu sync.Mutex
+	renewCh chan struct{}
 }
 
 func (t *tunnel) logf(f string, a ...any) { log.Printf("[t%s] "+f, append([]any{t.id}, a...)...) }
@@ -316,6 +349,9 @@ func newTunnel(c *config, hash string) *tunnel {
 	t.bufs.New = func() any { b := make([]byte, t.bufSize); return &b }
 	t.ctx, t.cancel = context.WithCancel(context.Background())
 	t.pool = newPool(t)
+	t.renewCh = make(chan struct{})
+	t.curSNI.Store(c.SNI)
+	t.seenSNI.Store("")
 	return t
 }
 
@@ -330,6 +366,7 @@ type link struct {
 	peer     string
 	lastRecv atomic.Int64
 	draining atomic.Bool
+	ctrl     chan []byte // control frames to send (nil if peer does not support them)
 }
 
 func newLink(t *tunnel, c net.Conn) *link {
@@ -390,6 +427,15 @@ func (l *link) writer() {
 			if flush() != nil {
 				return
 			}
+		case msg := <-l.ctrl:
+			var h [4]byte
+			binary.BigEndian.PutUint16(h[0:2], ctrlMarker)
+			binary.BigEndian.PutUint16(h[2:4], uint16(len(msg)))
+			bw.Write(h[:])
+			bw.Write(msg)
+			if flush() != nil {
+				return
+			}
 		case <-tick.C:
 			hdr[0], hdr[1] = 0, 0
 			bw.Write(hdr[:])
@@ -420,6 +466,17 @@ func (l *link) reader() error {
 		}
 		n := int(binary.BigEndian.Uint16(hdr[:]))
 		if n == 0 {
+			continue
+		}
+		if n == ctrlMarker {
+			if _, err := io.ReadFull(br, hdr[:]); err != nil {
+				return err
+			}
+			msg := make([]byte, int(binary.BigEndian.Uint16(hdr[:])))
+			if _, err := io.ReadFull(br, msg); err != nil {
+				return err
+			}
+			t.handleControl(string(msg))
 			continue
 		}
 		if n > t.bufSize {
@@ -709,14 +766,26 @@ func (s *listener) handle(raw net.Conn) {
 		c.Close()
 		return
 	}
-	if _, err := c.Write([]byte("OK")); err != nil {
+	var sid [8]byte
+	copy(sid[:], hello[32:])
+	ctrl := sid[6] == sidMagic0 && sid[7] == sidMagic1
+	reply := "OK"
+	if ctrl {
+		reply = "O2"
+	}
+	if _, err := c.Write([]byte(reply)); err != nil {
 		c.Close()
 		return
 	}
 	c.SetDeadline(time.Time{})
-	var sid [8]byte
-	copy(sid[:], hello[32:])
 	l := newLink(t, c)
+	if ctrl {
+		l.ctrl = make(chan []byte, 4)
+		if msg := t.sniControlMsg(); msg != "" {
+			l.ctrl <- []byte(msg)
+		}
+	}
+	t.seenSNI.Store(c.ConnectionState().ServerName)
 	if !t.pool.attach(sid, l) {
 		c.Close()
 		return
@@ -755,13 +824,16 @@ func clientTLS(c *config) *tls.Config {
 func (t *tunnel) runClient() {
 	var sid [8]byte
 	rand.Read(sid[:])
+	sid[6], sid[7] = sidMagic0, sidMagic1
 	hello := append(append([]byte{}, t.auth...), sid[:]...)
 	tcfg := clientTLS(t.cfg)
 	renew := "off"
 	if t.cfg.Lifetime > 0 {
 		renew = fmt.Sprintf("~%d min", t.cfg.Lifetime)
 	}
-	t.logf("client: %d parallel TLS links to %s (sni=%s, link renew %s)", t.cfg.Conns, t.cfg.Server, t.cfg.SNI, renew)
+	t.logf("client: %d parallel TLS links to %s (sni=%s, link renew %s)", t.cfg.Conns, t.cfg.Server, t.activeSNI(time.Now()), renew)
+	t.wg.Add(1)
+	go t.rotationWatcher()
 	for i := 0; i < t.cfg.Conns; i++ {
 		t.wg.Add(1)
 		go t.clientLoop(i+1, tcfg, hello)
@@ -827,7 +899,15 @@ func (t *tunnel) clientLoop(id int, tcfg *tls.Config, hello []byte) {
 			tm = time.NewTimer(lt)
 			renewC = tm.C
 		}
+		rotC := t.renewSignal()
 		select {
+		case <-rotC: // SNI switched: renew this link with the new SNI, links staggered
+			prev = l
+			go func(l *link, ch chan error) { <-ch; t.pool.remove(l) }(l, readerDone)
+			select {
+			case <-t.ctx.Done():
+			case <-time.After(time.Duration(id-1) * 700 * time.Millisecond):
+			}
 		case <-t.ctx.Done():
 			l.close()
 			<-readerDone
@@ -857,7 +937,9 @@ func (t *tunnel) dial(tcfg *tls.Config, hello []byte) (*link, error) {
 		return nil, err
 	}
 	tuneTCP(raw)
-	tc := tls.Client(raw, tcfg)
+	cfg := tcfg.Clone()
+	cfg.ServerName = t.activeSNI(time.Now())
+	tc := tls.Client(raw, cfg)
 	tc.SetDeadline(time.Now().Add(15 * time.Second))
 	if err := tc.HandshakeContext(ctx); err != nil {
 		raw.Close()
@@ -868,7 +950,7 @@ func (t *tunnel) dial(tcfg *tls.Config, hello []byte) (*link, error) {
 		return nil, err
 	}
 	var ok [2]byte
-	if _, err := io.ReadFull(tc, ok[:]); err != nil || string(ok[:]) != "OK" {
+	if _, err := io.ReadFull(tc, ok[:]); err != nil || (string(ok[:]) != "OK" && string(ok[:]) != "O2") {
 		tc.Close()
 		return nil, errors.New("authentication rejected - token/PSK does not match the other server")
 	}
@@ -886,9 +968,22 @@ func (t *tunnel) statusLoop() {
 	}
 	os.MkdirAll(filepath.Dir(path), 0755)
 	for {
+		now := time.Now()
 		s := fmt.Sprintf("mode=%s\nlinks=%d\nhealthy=%d\nrx=%d\ntx=%d\ndrops=%d\nreconnects=%d\nstarted=%d\nupdated=%d\n",
 			t.cfg.Mode, t.pool.count(), t.pool.healthyCount(), t.rx.Load(), t.tx.Load(), t.drops.Load(),
-			t.reconnects.Load(), t.started, time.Now().Unix())
+			t.reconnects.Load(), t.started, now.Unix())
+		if st := t.sni.Load(); st != nil && st.hours > 0 && len(st.list) > 0 {
+			_, a, b := slotOf(st, now)
+			s += fmt.Sprintf("sni_rotate=%d\nsni_tz=%s\nsni_list=%s\nsni_slot=%s-%s\nsni_next=%d\n", st.hours, st.loc(),
+				strings.Join(st.list, ","), a.In(st.loc()).Format("15:04"), b.In(st.loc()).Format("15:04"), t.nextSwitch(now).Unix())
+		} else {
+			s += "sni_rotate=0\n"
+		}
+		if t.cfg.Mode == "client" {
+			s += "sni=" + t.activeSNI(now) + "\n"
+		} else {
+			s += "sni_seen=" + t.seenSNI.Load().(string) + "\n"
+		}
 		tmp := path + ".tmp"
 		if os.WriteFile(tmp, []byte(s), 0644) == nil {
 			os.Rename(tmp, path)
@@ -984,9 +1079,14 @@ func (m *manager) start(c *config, hash string) error {
 	}
 	hook(t, c.Up, "up")
 	m.tunnels[c.ID] = t
+	t.loadSNIFile()
 	t.wg.Add(2)
 	go t.devReader()
 	go t.statusLoop()
+	if c.SNIScan {
+		t.wg.Add(1)
+		go t.scanLoop()
+	}
 	if c.Mode == "client" {
 		go t.runClient()
 	}
@@ -1040,6 +1140,7 @@ func (m *manager) scan() map[string]confFile {
 		if !c.Enabled {
 			continue
 		}
+		c.SNIFile = filepath.Join(filepath.Dir(p), id+".sni")
 		h := sha256.Sum256(data)
 		out[id] = confFile{c, hex.EncodeToString(h[:])}
 	}
@@ -1061,7 +1162,8 @@ func (m *manager) reload() {
 	}
 	sort.Strings(ids)
 	for _, id := range ids {
-		if _, running := m.tunnels[id]; running {
+		if t, running := m.tunnels[id]; running {
+			t.loadSNIFile()
 			continue
 		}
 		if err := m.start(want[id].cfg, want[id].hash); err != nil {
@@ -1091,10 +1193,22 @@ func main() {
 	flag.Var(&files, "config", "tunnel config file (repeatable)")
 	dir := flag.String("dir", "", "directory with tunnel *.conf files (reloaded on SIGHUP)")
 	showVer := flag.Bool("version", false, "print version")
+	doScan := flag.Bool("scan", false, "scan popular SNI domains from this server and print the best")
+	scanN := flag.Int("n", 6, "with -scan: how many domains to keep")
+	scanOut := flag.String("o", "", "with -scan: write rotation file (hours + domains)")
+	scanHours := flag.Int("hours", 4, "with -scan -o: switch interval in hours (0 = rotation off)")
+	scanTZ := flag.String("tz", "Asia/Tehran", "with -scan -o: timezone whose midnight starts the slots")
+	slotInfo := flag.String("slots", "", "print the SNI schedule of a rotation file")
 	flag.Parse()
 	if *showVer {
 		fmt.Println("gretls", version)
 		return
+	}
+	if *doScan {
+		os.Exit(scanCLI(*scanN, *scanOut, *scanHours, *scanTZ))
+	}
+	if *slotInfo != "" {
+		os.Exit(slotsCLI(*slotInfo))
 	}
 	log.SetFlags(0)
 	if len(files) == 0 && *dir == "" {

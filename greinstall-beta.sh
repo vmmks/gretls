@@ -15,12 +15,12 @@
 #  - SNI auto-rotation: Iran side scans popular domains and switches every N hours
 #    on fixed Tehran-time slots (00-04, 04-08, ...); both servers share timezone + NTP
 #
-#  Install: bash <(curl -fsSL https://raw.githubusercontent.com/vmmks/gretls/main/greinstall-beta.sh)
+#  Install: bash <(curl -fsSL https://raw.githubusercontent.com/vmmks/gretls/main/greinstall.sh)
 #  Menu:    gretls-menu
 #  Target:  Ubuntu 24.04 (x86_64 / arm64)
 # =============================================================================
 
-SCRIPT_VERSION="1.2.0-beta"
+SCRIPT_VERSION="1.2.0"
 CORE_VERSION="1.2.0"
 TIMEZONE="Asia/Tehran"
 BIN="/usr/local/bin/gretls"
@@ -42,7 +42,7 @@ DEFAULT_MTU=9000
 DEFAULT_CONNS=4
 DEFAULT_LIFETIME=10
 DEFAULT_SNI="www.speedtest.net"
-REPO_RAW="https://raw.githubusercontent.com/vmmks/gretls/main/greinstall-beta.sh"
+REPO_RAW="https://raw.githubusercontent.com/vmmks/gretls/main/greinstall.sh"
 
 SELF="$(readlink -f "${BASH_SOURCE[0]:-$0}" 2>/dev/null)"
 

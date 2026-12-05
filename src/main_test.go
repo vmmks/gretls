@@ -2,14 +2,17 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
+	"errors"
 	"io"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -472,4 +475,141 @@ func TestThroughput(t *testing.T) {
 	}
 	el := lastAt.Sub(start).Seconds()
 	t.Logf("%d/%d pkts x 8.9KB in %.2fs = %.0f Mbit/s", got, N, el, float64(got)*8900*8/el/1e6)
+}
+
+// Reverse-mode style: the listener owns the SNI list and pushes it; the client rotates.
+func TestSNIRotationPushed(t *testing.T) {
+	slotUnit = 400 * time.Millisecond
+	defer func() { slotUnit = time.Hour }()
+	dir := t.TempDir()
+	c1, k1, fp1 := mkCert(t, dir, "a", "www.speedtest.net")
+	addr := freePort(t)
+	sdir, cdir := filepath.Join(dir, "s"), filepath.Join(dir, "c")
+	os.MkdirAll(sdir, 0700)
+	os.MkdirAll(cdir, 0700)
+	os.WriteFile(filepath.Join(sdir, "11.sni"), []byte("hours=1\nwww.speedtest.net\ndl.google.com\nwww.microsoft.com\n"), 0600)
+	writeConf(t, sdir, "11", "MODE=server\nLISTEN="+addr+"\nCERT="+c1+"\nKEY="+k1+"\nSNI=www.speedtest.net\nPSK=x\nTUN=ss11\n")
+	writeConf(t, cdir, "11", "MODE=client\nSERVER="+addr+"\nSNI=www.speedtest.net\nFP="+fp1+"\nPSK=x\nTUN=sc11\nCONNS=3\nLIFETIME=0\n")
+	sm, cm := newManager(), newManager()
+	sm.dir, cm.dir = sdir, cdir
+	sm.reload()
+	cm.reload()
+	defer sm.stopAll()
+	defer cm.stopAll()
+	waitLinks(t, cm, "11", 3)
+	seen := map[string]bool{}
+	last := map[int]int{}
+	sent, got, seq := 0, 0, 0
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		for f := 0; f < 6; f++ {
+			dev("sc11").in <- mkPkt(5000+f, seq, 800)
+			sent++
+		}
+		seq++
+		time.Sleep(4 * time.Millisecond)
+		sm.mu.Lock()
+		seen[sm.tunnels["11"].seenSNI.Load().(string)] = true
+		sm.mu.Unlock()
+	drain:
+		for {
+			select {
+			case p := <-dev("ss11").out:
+				got++
+				port, s := pktPort(p), pktSeq(p)
+				if v, ok := last[port]; ok && s <= v {
+					t.Fatalf("reordered flow %d", port)
+				}
+				last[port] = s
+			default:
+				break drain
+			}
+		}
+	}
+	got += len(recvN(t, dev("ss11"), sent-got, 2*time.Second))
+	data, _ := os.ReadFile(filepath.Join(cdir, "11.sni"))
+	t.Logf("server saw SNIs %v; delivered %d/%d; client file: %q", seen, got, sent, string(data))
+	if !strings.Contains(string(data), "dl.google.com") {
+		t.Fatal("client did not receive/persist the pushed SNI list")
+	}
+	n := 0
+	for _, s := range []string{"www.speedtest.net", "dl.google.com", "www.microsoft.com"} {
+		if seen[s] {
+			n++
+		}
+	}
+	if n < 2 {
+		t.Fatalf("client did not rotate SNIs: %v", seen)
+	}
+	if float64(got) < float64(sent)*0.995 {
+		t.Fatalf("loss during SNI switches: %d/%d", got, sent)
+	}
+	// turning rotation off on the listener propagates
+	os.WriteFile(filepath.Join(sdir, "11.sni"), []byte("hours=0\n"), 0600)
+	sm.reload()
+	time.Sleep(500 * time.Millisecond)
+	cm.mu.Lock()
+	_, rot := cm.tunnels["11"].rotating()
+	cm.mu.Unlock()
+	if rot {
+		t.Fatal("rotation-off was not propagated to the client")
+	}
+}
+
+func TestSNIScanner(t *testing.T) {
+	old := scanDial
+	defer func() { scanDial = old }()
+	scanDial = func(ctx context.Context, host string) (time.Duration, error) {
+		if strings.Contains(host, "google") || strings.Contains(host, "github") {
+			return 0, errors.New("blocked")
+		}
+		return time.Duration(len(host)) * time.Millisecond, nil
+	}
+	res := scanSNIs(context.Background(), sniCandidates)
+	best := bestN(res, 6)
+	if len(best) != 6 {
+		t.Fatalf("want 6, got %v", best)
+	}
+	for i, h := range best {
+		if strings.Contains(h, "google") || strings.Contains(h, "github") {
+			t.Fatal("blocked domain picked")
+		}
+		if i > 0 && len(h) < len(best[i-1]) {
+			t.Fatal("not sorted by speed")
+		}
+	}
+	dir := t.TempDir()
+	c := &config{ID: "1", Mode: "client", SNIScan: true, SNIHours: 3, SNIFile: filepath.Join(dir, "1.sni"), MTU: 1500, PSK: "x"}
+	tt := newTunnel(c, "h")
+	tt.scanOnce()
+	data, _ := os.ReadFile(c.SNIFile)
+	if !strings.HasPrefix(string(data), "hours=3\n") || strings.Count(string(data), "\n") != 7 {
+		t.Fatalf("bad sni file: %q", data)
+	}
+	t.Logf("picked: %v", best)
+}
+
+func TestSlotsTehran(t *testing.T) {
+	loc, _ := time.LoadLocation("Asia/Tehran")
+	st := &sniState{hours: 4, list: []string{"a.com", "b.com", "c.com", "d.com", "e.com", "f.com"}, tz: "Asia/Tehran"}
+	at := func(h, m int) time.Time { return time.Date(2026, 12, 5, h, m, 0, 0, loc) }
+	n0, a, b := slotOf(st, at(3, 59))
+	n1, a1, _ := slotOf(st, at(4, 0))
+	if n1 != n0+1 || a.In(loc).Hour() != 0 || b.In(loc).Hour() != 4 || a1.In(loc).Hour() != 4 {
+		t.Fatalf("bad boundaries: %v %v %v", a, b, a1)
+	}
+	n5, _, e := slotOf(st, at(23, 30))
+	nNext, _, _ := slotOf(st, at(23, 30).Add(time.Hour))
+	if e.In(loc).Hour() != 0 || nNext != n5+1 {
+		t.Fatalf("day wrap wrong: end %v", e)
+	}
+	// 6 slots/day and 6 domains: each 4h block of the day keeps its own domain, every day
+	seen := map[int64]bool{}
+	for h := 0; h < 24; h += 4 {
+		n, _, _ := slotOf(st, at(h, 10))
+		seen[n%6] = true
+	}
+	if len(seen) != 6 {
+		t.Fatalf("expected 6 different domains per day, got %d", len(seen))
+	}
 }
