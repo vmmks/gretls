@@ -45,7 +45,7 @@ After install: `gretls-menu`  (update later with menu **12**)
 - Doctor health check (menu **14**): service, versions, timezone/NTP, config
   validation (`gretls -check`), per-tunnel links/RTT, GRE ping, firewall lock
 - Verified releases: payload SHA-256 in the installer, `greinstall.sh.sha256`
-  checked on update, reproducible `./build.sh` + CI
+  checked on update, reproducible `bash build.sh` + CI
 - BBR + fq, large buffers, jumbo inner MTU, RPS/offloads
 
 ## Layers
@@ -59,10 +59,10 @@ Core source: `src/`
 ## Development / build
 
 ```bash
-./build.sh              # vet + tests, cross-compile amd64/arm64, embed into installer, verify
-./build.sh --skip-tests # same, without the test suite
-./build.sh --verify-only
-./build.sh --set-version 1.3.0
+bash build.sh              # vet + tests, cross-compile amd64/arm64, embed into installer, verify
+bash build.sh --skip-tests # same, without the test suite
+bash build.sh --verify-only
+bash build.sh --set-version 1.3.0
 ```
 
 `VERSION` is the single source of truth; `build.sh` syncs it into the core and
