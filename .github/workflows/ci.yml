@@ -21,8 +21,8 @@ jobs:
           bash -n greinstall-beta.sh
           bash -n build.sh
       - name: Verify committed payloads and checksums
-        run: ./build.sh --verify-only
+        run: bash build.sh --verify-only
       - name: Rebuild and verify embedded payloads are in sync
         run: |
-          ./build.sh --skip-tests
-          ./build.sh --verify-only
+          bash build.sh --skip-tests
+          bash build.sh --verify-only
