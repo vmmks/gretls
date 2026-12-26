@@ -1,0 +1,28 @@
+name: CI
+on:
+  push:
+  pull_request:
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.7'
+      - name: Vet and test core
+        working-directory: src
+        run: |
+          go vet ./...
+          go test -count=1 -timeout 300s ./...
+      - name: Shell syntax
+        run: |
+          bash -n greinstall.sh
+          bash -n greinstall-beta.sh
+          bash -n build.sh
+      - name: Verify committed payloads and checksums
+        run: ./build.sh --verify-only
+      - name: Rebuild and verify embedded payloads are in sync
+        run: |
+          ./build.sh --skip-tests
+          ./build.sh --verify-only
