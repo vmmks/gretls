@@ -170,6 +170,9 @@ func slotOf(st *sniState, now time.Time) (int64, time.Time, time.Time) {
 }
 
 func (t *tunnel) activeSNI(now time.Time) string {
+	if ov := t.sniOverride.Load(); ov != nil && now.Before(ov.until) {
+		return ov.sni
+	}
 	if st, ok := t.rotating(); ok {
 		n, _, _ := slotOf(st, now)
 		return st.list[n%int64(len(st.list))]
@@ -257,11 +260,28 @@ func (t *tunnel) broadcastSNI() {
 	}
 }
 
-func (t *tunnel) handleControl(msg string) {
+func (t *tunnel) handleControl(l *link, msg string) {
+	f := strings.Fields(msg)
+	if len(f) == 2 && (f[0] == "PING" || f[0] == "PONG") {
+		ts, err := strconv.ParseInt(f[1], 10, 64)
+		if err != nil {
+			return
+		}
+		if f[0] == "PING" {
+			if l != nil && l.ctrl != nil {
+				select {
+				case l.ctrl <- []byte("PONG " + f[1]):
+				default:
+				}
+			}
+		} else if l != nil {
+			l.noteRTT(time.Duration(time.Now().UnixNano() - ts))
+		}
+		return
+	}
 	if t.cfg.Mode != "client" || t.cfg.SNIScan {
 		return // a side that scans itself decides its own SNIs
 	}
-	f := strings.Fields(msg)
 	if len(f) < 2 || f[0] != "SNIROT" {
 		return
 	}

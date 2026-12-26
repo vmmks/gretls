@@ -4,11 +4,16 @@
 // and reloads them on SIGHUP: only added / changed / removed tunnels are touched.
 //
 // Wire format inside TLS: [2 bytes big-endian length][IP packet]   (length 0 = keepalive)
-// Client hello after TLS handshake: sha256("gretls-auth:"+psk) (32 bytes) + session id (8 bytes)
+// Client auth after TLS handshake (v2): "GTL2" + session id (8 bytes), server
+// replies a 32-byte nonce, client answers HMAC-SHA256(psk-key, nonce+sid).
+// Legacy v1 hello sha256("gretls-auth:"+psk)+sid is still accepted unless
+// AUTH=required, and new clients fall back to v1 against old servers.
 // Server answers "OK" on success, otherwise it behaves like a plain nginx web server.
 // Several server tunnels can share one TCP port: the PSK selects the tunnel.
 //
-// Packets are spread over N parallel TLS links by inner-flow hash (GRE is parsed).
+// Packets are spread over N parallel TLS links by inner-flow hash (GRE is parsed),
+// pinned per flow while active and rebalanced on flowlet idle gaps by link score
+// (measured RTT via PING/PONG control frames + queue depth).
 // Links that stop receiving (keepalive every 2s) or whose queue fills up are skipped,
 // dead links are dropped after 10s, and client links are renewed periodically
 // (make-before-break) because long-lived busy TLS flows get throttled on some networks.
@@ -17,6 +22,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -47,7 +53,7 @@ import (
 )
 
 const (
-	version     = "1.2.0"
+	version     = "1.3.0"
 	tunsetiff   = 0x400454ca
 	iffTun      = 0x0001
 	iffNoPi     = 0x1000
@@ -59,6 +65,7 @@ const (
 	maxLinks    = 64
 	helloLen    = 40
 	authPrefix  = "gretls-auth:"
+	authV2Magic = "GTL2"
 	drainDelay  = 3 * time.Second
 	statusEvery = 2 * time.Second
 	ctrlMarker  = 0xFFFF // frame length value that announces a control frame
@@ -90,7 +97,9 @@ var (
 type config struct {
 	ID                                            string
 	Mode, Listen, Server, SNI, Cert, Key, FP, PSK string
+	Auth                                          string // "", auto, v1, v2, required
 	Tun, Addr, Up, Down, Status                   string
+	Servers                                       []string
 	Conns, MTU, Lifetime                          int
 	Enabled                                       bool
 	SNIScan                                       bool
@@ -119,6 +128,12 @@ func parseConfig(id string, data []byte) (*config, error) {
 			c.Listen = v
 		case "SERVER":
 			c.Server = v
+		case "SERVERS":
+			for _, e := range strings.Split(v, ",") {
+				if e = strings.TrimSpace(e); e != "" {
+					c.Servers = append(c.Servers, e)
+				}
+			}
 		case "SNI":
 			c.SNI = v
 		case "CERT":
@@ -129,6 +144,8 @@ func parseConfig(id string, data []byte) (*config, error) {
 			c.FP = strings.ToLower(strings.ReplaceAll(v, ":", ""))
 		case "PSK":
 			c.PSK = v
+		case "AUTH":
+			c.Auth = strings.ToLower(v)
 		case "TUN":
 			c.Tun = v
 		case "ADDR":
@@ -161,6 +178,11 @@ func parseConfig(id string, data []byte) (*config, error) {
 	if c.PSK == "" {
 		return nil, errors.New("PSK is empty")
 	}
+	switch c.Auth {
+	case "", "auto", "v1", "v2", "required":
+	default:
+		return nil, errors.New("AUTH must be auto, v1, v2 or required")
+	}
 	if c.MTU < 576 || c.MTU > 65000 {
 		return nil, errors.New("MTU must be 576..65000")
 	}
@@ -179,10 +201,24 @@ func parseConfig(id string, data []byte) (*config, error) {
 	if c.Mode == "server" && (c.Listen == "" || c.Cert == "" || c.Key == "") {
 		return nil, errors.New("server needs LISTEN, CERT and KEY")
 	}
+	if c.Mode == "client" && c.Server == "" && len(c.Servers) > 0 {
+		c.Server = c.Servers[0]
+	}
 	if c.Mode == "client" && (c.Server == "" || c.FP == "") {
-		return nil, errors.New("client needs SERVER and FP")
+		return nil, errors.New("client needs SERVER (or SERVERS) and FP")
 	}
 	return c, nil
+}
+
+// endpoints returns the dial targets: SERVERS list if set, else the single SERVER.
+func (c *config) endpoints() []string {
+	if len(c.Servers) > 0 {
+		return c.Servers
+	}
+	if c.Server != "" {
+		return []string{c.Server}
+	}
+	return nil
 }
 
 // ================================================================= packet device
@@ -337,6 +373,28 @@ type tunnel struct {
 	seenSNI atomic.Value             // string: SNI the client used (server side)
 	renewMu sync.Mutex
 	renewCh chan struct{}
+
+	flows map[uint32]*flowEntry // only touched by devReader
+
+	endpointIdx atomic.Uint64
+	curEndpoint atomic.Value // string
+	sniOverride atomic.Pointer[sniOverride]
+
+	peerV2       atomic.Int32 // 0 unknown, 1 yes, -1 no (old server)
+	failMu       sync.Mutex
+	dialFails    int
+	lastDialFail time.Time
+	lastFailover time.Time
+}
+
+type sniOverride struct {
+	sni   string
+	until time.Time
+}
+
+type flowEntry struct {
+	link *link
+	last int64 // unix nano of last packet
 }
 
 func (t *tunnel) logf(f string, a ...any) { log.Printf("[t%s] "+f, append([]any{t.id}, a...)...) }
@@ -352,6 +410,8 @@ func newTunnel(c *config, hash string) *tunnel {
 	t.renewCh = make(chan struct{})
 	t.curSNI.Store(c.SNI)
 	t.seenSNI.Store("")
+	t.flows = map[uint32]*flowEntry{}
+	t.curEndpoint.Store(c.Server)
 	return t
 }
 
@@ -365,6 +425,7 @@ type link struct {
 	once     sync.Once
 	peer     string
 	lastRecv atomic.Int64
+	rttEWMA  atomic.Int64 // nanoseconds, 0 = unknown
 	draining atomic.Bool
 	ctrl     chan []byte // control frames to send (nil if peer does not support them)
 }
@@ -380,6 +441,36 @@ func (l *link) close() {
 		close(l.done)
 		l.conn.Close()
 	})
+}
+
+// score ranks links for new/flowlet traffic: lower is better. Unknown RTT is
+// treated as 100ms so measured fast links win but unmeasured links still work.
+func (l *link) score() float64 {
+	rttMs := float64(100)
+	if r := l.rttEWMA.Load(); r > 0 {
+		rttMs = float64(r) / float64(time.Millisecond)
+		if rttMs < 1 {
+			rttMs = 1
+		}
+	}
+	q := float64(len(l.out))
+	return rttMs*(1+q/64) + q*2
+}
+
+func (l *link) noteRTT(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	for {
+		old := l.rttEWMA.Load()
+		next := int64(d)
+		if old > 0 {
+			next = old + (int64(d)-old)/4 // EWMA alpha 1/4
+		}
+		if l.rttEWMA.CompareAndSwap(old, next) {
+			return
+		}
+	}
 }
 
 func (l *link) healthy(now int64) bool {
@@ -437,8 +528,17 @@ func (l *link) writer() {
 				return
 			}
 		case <-tick.C:
-			hdr[0], hdr[1] = 0, 0
-			bw.Write(hdr[:])
+			if l.ctrl != nil {
+				msg := []byte("PING " + strconv.FormatInt(time.Now().UnixNano(), 10))
+				var h [4]byte
+				binary.BigEndian.PutUint16(h[0:2], ctrlMarker)
+				binary.BigEndian.PutUint16(h[2:4], uint16(len(msg)))
+				bw.Write(h[:])
+				bw.Write(msg)
+			} else {
+				hdr[0], hdr[1] = 0, 0
+				bw.Write(hdr[:])
+			}
 			if flush() != nil {
 				return
 			}
@@ -476,7 +576,7 @@ func (l *link) reader() error {
 			if _, err := io.ReadFull(br, msg); err != nil {
 				return err
 			}
-			t.handleControl(string(msg))
+			t.handleControl(l, string(msg))
 			continue
 		}
 		if n > t.bufSize {
@@ -602,6 +702,86 @@ func (p *pool) pick(h uint32) *link {
 	return ls[idx] // nothing healthy: keep trying the hashed one
 }
 
+// pickBest chooses the healthy link with the lowest score (RTT + queue),
+// starting the scan at the hashed position so equal links spread by hash.
+func (p *pool) pickBest(h uint32) *link {
+	ls := *p.snap.Load()
+	n := len(ls)
+	if n == 0 {
+		return nil
+	}
+	idx := int(h % uint32(n))
+	now := time.Now().UnixNano()
+	var best *link
+	bestScore := 0.0
+	for k := 0; k < n; k++ {
+		l := ls[(idx+k)%n]
+		if !l.healthy(now) {
+			continue
+		}
+		if sc := l.score(); best == nil || sc < bestScore {
+			best, bestScore = l, sc
+		}
+	}
+	if best != nil {
+		return best
+	}
+	return ls[idx] // nothing healthy: keep trying the hashed one
+}
+
+const flowletIdle = 2 * time.Second
+
+// pickFlow pins an active flow to its link (no reordering); after an idle gap
+// or when the link is gone/unhealthy the flow is rebalanced to the best link.
+func (t *tunnel) pickFlow(h uint32, now int64) *link {
+	if e, ok := t.flows[h]; ok && now-e.last < int64(flowletIdle) && e.link.healthy(now) {
+		for _, l := range *t.pool.snap.Load() {
+			if l == e.link {
+				e.last = now
+				return l
+			}
+		}
+	}
+	l := t.pool.pickBest(h)
+	if l == nil {
+		delete(t.flows, h)
+		return nil
+	}
+	t.flows[h] = &flowEntry{link: l, last: now}
+	if len(t.flows) > 8192 { // opportunistic cleanup of idle flows
+		for k, e := range t.flows {
+			if now-e.last > int64(30*time.Second) {
+				delete(t.flows, k)
+			}
+		}
+	}
+	return l
+}
+
+// rttStats returns avg/min RTT in ms over links that have a measurement.
+func (p *pool) rttStats() (avgMs, minMs int, perLink []int) {
+	sum, n := int64(0), 0
+	minMs = -1
+	for _, l := range *p.snap.Load() {
+		r := l.rttEWMA.Load()
+		if r <= 0 {
+			perLink = append(perLink, -1)
+			continue
+		}
+		ms := int(r / int64(time.Millisecond))
+		perLink = append(perLink, ms)
+		sum += int64(ms)
+		n++
+		if minMs < 0 || ms < minMs {
+			minMs = ms
+		}
+	}
+	if n == 0 {
+		return -1, -1, perLink
+	}
+	return int(sum / int64(n)), minMs, perLink
+}
+
 func (t *tunnel) devReader() {
 	defer t.wg.Done()
 	for {
@@ -618,7 +798,7 @@ func (t *tunnel) devReader() {
 			t.putBuf(bp)
 			continue
 		}
-		l := t.pool.pick(hashIP((*bp)[:n], 0))
+		l := t.pickFlow(hashIP((*bp)[:n], 0), time.Now().UnixNano())
 		if l == nil {
 			t.putBuf(bp)
 			t.drops.Add(1)
@@ -638,6 +818,47 @@ func (t *tunnel) devReader() {
 func authToken(psk string) []byte {
 	s := sha256.Sum256([]byte(authPrefix + psk))
 	return s[:]
+}
+
+// authV2Response is the client's answer to the server nonce (one-time, so a
+// captured response cannot be replayed).
+func authV2Response(key, nonce, sid []byte) []byte {
+	m := hmac.New(sha256.New, key)
+	m.Write([]byte("gretls-auth-v2:"))
+	m.Write(nonce)
+	m.Write(sid)
+	return m.Sum(nil)
+}
+
+// handshakeLimiter bounds TLS+auth handshakes: concurrent cap plus per-IP and
+// global fixed-window rates. Sized well above legitimate reconnect bursts
+// (32 links/tunnel) while blunting scanner floods.
+type handshakeLimiter struct {
+	mu          sync.Mutex
+	windowStart time.Time
+	global      int
+	perIP       map[string]int
+	sem         chan struct{}
+}
+
+func newHandshakeLimiter() *handshakeLimiter {
+	return &handshakeLimiter{perIP: map[string]int{}, sem: make(chan struct{}, 128)}
+}
+
+func (h *handshakeLimiter) allow(ip string, now time.Time) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if now.Sub(h.windowStart) >= time.Minute {
+		h.windowStart = now
+		h.global = 0
+		h.perIP = map[string]int{}
+	}
+	if h.global >= 1200 || h.perIP[ip] >= 240 {
+		return false
+	}
+	h.global++
+	h.perIP[ip]++
+	return true
 }
 
 func tuneTCP(c net.Conn) {
@@ -686,6 +907,7 @@ type listener struct {
 	mu      sync.RWMutex
 	tunnels map[string]*tunnel
 	tlsCfg  *tls.Config
+	limiter *handshakeLimiter
 }
 
 func (s *listener) snapshot() []*tunnel {
@@ -726,6 +948,27 @@ func (s *listener) serve() {
 }
 
 func (s *listener) handle(raw net.Conn) {
+	if s.limiter != nil {
+		ip, _, _ := net.SplitHostPort(raw.RemoteAddr().String())
+		if !s.limiter.allow(ip, time.Now()) {
+			raw.Close()
+			return
+		}
+		select {
+		case s.limiter.sem <- struct{}{}:
+		default:
+			raw.Close()
+			return
+		}
+	}
+	released := false
+	release := func() {
+		if !released && s.limiter != nil {
+			released = true
+			<-s.limiter.sem
+		}
+	}
+	defer release()
 	tuneTCP(raw)
 	c := tls.Server(raw, s.tlsCfg)
 	c.SetDeadline(time.Now().Add(15 * time.Second))
@@ -734,20 +977,60 @@ func (s *listener) handle(raw net.Conn) {
 		return
 	}
 	cands := s.snapshot()
-	var hello [helloLen]byte
-	got := 0
-	for got < helloLen {
-		m, err := c.Read(hello[got:])
-		got += m
-		k := got
-		if k > 32 {
-			k = 32
+	var first [4]byte
+	if _, err := io.ReadFull(c, first[:]); err != nil {
+		c.Close()
+		return
+	}
+	var t *tunnel
+	var sid [8]byte
+	if string(first[:]) == authV2Magic {
+		if _, err := io.ReadFull(c, sid[:]); err != nil {
+			c.Close()
+			return
 		}
-		if k > 0 {
+		nonce := make([]byte, 32)
+		if _, err := rand.Read(nonce); err != nil {
+			c.Close()
+			return
+		}
+		if _, err := c.Write(nonce); err != nil {
+			c.Close()
+			return
+		}
+		resp := make([]byte, 32)
+		if _, err := io.ReadFull(c, resp); err != nil {
+			c.Close()
+			return
+		}
+		for _, cand := range cands {
+			want := authV2Response(cand.auth, nonce, sid[:])
+			if subtle.ConstantTimeCompare(resp, want) == 1 {
+				t = cand
+				break
+			}
+		}
+		if t == nil {
+			fakeHTTP(c, first[:])
+			return
+		}
+	} else {
+		// legacy v1 hello (or an active probe): filter candidates by prefix
+		var hello [helloLen]byte
+		copy(hello[:], first[:])
+		got := 4
+		for {
+			k := got
+			if k > 32 {
+				k = 32
+			}
 			keep := cands[:0]
-			for _, t := range cands {
-				if subtle.ConstantTimeCompare(hello[:k], t.auth[:k]) == 1 {
-					keep = append(keep, t)
+			for _, cand := range cands {
+				if cand.cfg.Auth == "required" {
+					continue
+				}
+				if subtle.ConstantTimeCompare(hello[:k], cand.auth[:k]) == 1 {
+					keep = append(keep, cand)
 				}
 			}
 			cands = keep
@@ -755,19 +1038,23 @@ func (s *listener) handle(raw net.Conn) {
 				fakeHTTP(c, hello[:got])
 				return
 			}
+			if got >= helloLen {
+				break
+			}
+			m, err := c.Read(hello[got:])
+			got += m
+			if err != nil {
+				c.Close()
+				return
+			}
 		}
-		if err != nil {
-			c.Close()
-			return
-		}
+		t = cands[0]
+		copy(sid[:], hello[32:])
 	}
-	t := cands[0]
 	if t.ctx.Err() != nil {
 		c.Close()
 		return
 	}
-	var sid [8]byte
-	copy(sid[:], hello[32:])
 	ctrl := sid[6] == sidMagic0 && sid[7] == sidMagic1
 	reply := "OK"
 	if ctrl {
@@ -778,6 +1065,7 @@ func (s *listener) handle(raw net.Conn) {
 		return
 	}
 	c.SetDeadline(time.Time{})
+	release() // handshake done; established links do not hold the semaphore
 	l := newLink(t, c)
 	if ctrl {
 		l.ctrl = make(chan []byte, 4)
@@ -831,12 +1119,12 @@ func (t *tunnel) runClient() {
 	if t.cfg.Lifetime > 0 {
 		renew = fmt.Sprintf("~%d min", t.cfg.Lifetime)
 	}
-	t.logf("client: %d parallel TLS links to %s (sni=%s, link renew %s)", t.cfg.Conns, t.cfg.Server, t.activeSNI(time.Now()), renew)
+	t.logf("client: %d parallel TLS links to %s (sni=%s, link renew %s)", t.cfg.Conns, strings.Join(t.cfg.endpoints(), ","), t.activeSNI(time.Now()), renew)
 	t.wg.Add(1)
 	go t.rotationWatcher()
 	for i := 0; i < t.cfg.Conns; i++ {
 		t.wg.Add(1)
-		go t.clientLoop(i+1, tcfg, hello)
+		go t.clientLoop(i+1, tcfg, hello, sid)
 		select {
 		case <-t.ctx.Done():
 			return
@@ -853,7 +1141,7 @@ func (t *tunnel) lifetime() time.Duration {
 	return time.Duration(base * (0.75 + mrand.Float64()*0.5))
 }
 
-func (t *tunnel) clientLoop(id int, tcfg *tls.Config, hello []byte) {
+func (t *tunnel) clientLoop(id int, tcfg *tls.Config, hello []byte, sid [8]byte) {
 	defer t.wg.Done()
 	backoff := 500 * time.Millisecond
 	var prev *link
@@ -863,10 +1151,14 @@ func (t *tunnel) clientLoop(id int, tcfg *tls.Config, hello []byte) {
 		}
 	}()
 	for t.ctx.Err() == nil {
-		l, err := t.dial(tcfg, hello)
+		l, err := t.dial(tcfg, hello, sid)
 		if err != nil {
 			if t.ctx.Err() != nil {
 				return
+			}
+			t.noteDialFailure(time.Now())
+			if len(t.cfg.endpoints()) > 1 {
+				t.endpointIdx.Add(1) // try the next endpoint on the next attempt
 			}
 			t.logf("link #%d connect failed: %s", id, cleanErr(err))
 			select {
@@ -880,6 +1172,7 @@ func (t *tunnel) clientLoop(id int, tcfg *tls.Config, hello []byte) {
 			continue
 		}
 		backoff = 500 * time.Millisecond
+		t.noteDialSuccess()
 		t.pool.add(l)
 		go l.writer()
 		readerDone := make(chan error, 1)
@@ -928,11 +1221,97 @@ func (t *tunnel) clientLoop(id int, tcfg *tls.Config, hello []byte) {
 	}
 }
 
-func (t *tunnel) dial(tcfg *tls.Config, hello []byte) (*link, error) {
+func (t *tunnel) nextEndpoint() string {
+	eps := t.cfg.endpoints()
+	if len(eps) == 0 {
+		return t.cfg.Server
+	}
+	ep := eps[int(t.endpointIdx.Load()%uint64(len(eps)))]
+	t.curEndpoint.Store(ep)
+	return ep
+}
+
+// noteDialFailure advances to the next SNI early when dials keep failing and
+// no healthy link remains (e.g. the current SNI got filtered mid-slot).
+// The override lasts until the end of the current slot. Returns true on failover.
+func (t *tunnel) noteDialFailure(now time.Time) bool {
+	t.failMu.Lock()
+	defer t.failMu.Unlock()
+	if now.Sub(t.lastDialFail) > 60*time.Second {
+		t.dialFails = 0
+	}
+	t.lastDialFail = now
+	t.dialFails++
+	if t.dialFails < 3 || t.pool.healthyCount() > 0 {
+		return false
+	}
+	st, ok := t.rotating()
+	if !ok || len(st.list) < 2 || now.Sub(t.lastFailover) < 60*time.Second {
+		return false
+	}
+	cur := t.activeSNI(now)
+	idx := 0
+	for i, h := range st.list {
+		if h == cur {
+			idx = i
+			break
+		}
+	}
+	next := st.list[(idx+1)%len(st.list)]
+	until := t.nextSwitch(now)
+	if until.IsZero() || !until.After(now) {
+		until = now.Add(time.Hour)
+	}
+	t.sniOverride.Store(&sniOverride{sni: next, until: until})
+	t.lastFailover = now
+	t.dialFails = 0
+	t.logf("SNI failover: %s unreachable, switching early to %s until %s", cur, next, until.Format("15:04"))
+	return true
+}
+
+func (t *tunnel) noteDialSuccess() {
+	t.failMu.Lock()
+	t.dialFails = 0
+	t.failMu.Unlock()
+}
+
+var errAuthRejected = errors.New("authentication rejected - token/PSK does not match the other server")
+
+func (t *tunnel) dial(tcfg *tls.Config, hello []byte, sid [8]byte) (*link, error) {
+	switch t.cfg.Auth {
+	case "v1":
+		return t.dialOnce(tcfg, hello, sid, false)
+	case "v2", "required":
+		return t.dialOnce(tcfg, hello, sid, true)
+	}
+	// auto: v2 first, fall back to v1 against an old server (cached per tunnel)
+	if t.peerV2.Load() < 0 {
+		return t.dialOnce(tcfg, hello, sid, false)
+	}
+	l, err := t.dialOnce(tcfg, hello, sid, true)
+	if err == nil {
+		t.peerV2.Store(1)
+		return l, nil
+	}
+	if t.peerV2.Load() > 0 {
+		return nil, err // peer spoke v2 before; do not downgrade on errors
+	}
+	if !errors.Is(err, errAuthRejected) && !errors.Is(err, errNoNonce) {
+		return nil, err // TCP/TLS/SNI failure: v1 would fail the same way
+	}
+	t.peerV2.Store(-1)
+	t.logf("peer does not support auth v2, falling back to v1 (update the other server)")
+	return t.dialOnce(tcfg, hello, sid, false)
+}
+
+var errNoNonce = errors.New("no auth v2 nonce from peer")
+
+func (t *tunnel) dialOnce(tcfg *tls.Config, hello []byte, sid [8]byte, useV2 bool) (*link, error) {
 	d := net.Dialer{Timeout: 10 * time.Second, KeepAlive: 15 * time.Second}
 	ctx, cancel := context.WithTimeout(t.ctx, 15*time.Second)
 	defer cancel()
-	raw, err := d.DialContext(ctx, "tcp", t.cfg.Server)
+	endpoint := t.nextEndpoint()
+	raw, err := d.DialContext(ctx, "tcp", endpoint)
 	if err != nil {
 		return nil, err
 	}
@@ -945,17 +1324,40 @@ func (t *tunnel) dial(tcfg *tls.Config, hello []byte) (*link, error) {
 		raw.Close()
 		return nil, fmt.Errorf("tls handshake: %w", err)
 	}
-	if _, err := tc.Write(hello); err != nil {
-		tc.Close()
-		return nil, err
+	if useV2 {
+		msg := append([]byte(authV2Magic), sid[:]...)
+		if _, err := tc.Write(msg); err != nil {
+			tc.Close()
+			return nil, err
+		}
+		nonce := make([]byte, 32)
+		tc.SetReadDeadline(time.Now().Add(3 * time.Second)) // old servers never send a nonce
+		if _, err := io.ReadFull(tc, nonce); err != nil {
+			tc.Close()
+			return nil, errNoNonce
+		}
+		tc.SetDeadline(time.Now().Add(10 * time.Second))
+		if _, err := tc.Write(authV2Response(t.auth, nonce, sid[:])); err != nil {
+			tc.Close()
+			return nil, err
+		}
+	} else {
+		if _, err := tc.Write(hello); err != nil {
+			tc.Close()
+			return nil, err
+		}
 	}
 	var ok [2]byte
 	if _, err := io.ReadFull(tc, ok[:]); err != nil || (string(ok[:]) != "OK" && string(ok[:]) != "O2") {
 		tc.Close()
-		return nil, errors.New("authentication rejected - token/PSK does not match the other server")
+		return nil, errAuthRejected
 	}
 	tc.SetDeadline(time.Time{})
-	return newLink(t, tc), nil
+	l := newLink(t, tc)
+	if string(ok[:]) == "O2" {
+		l.ctrl = make(chan []byte, 4)
+	}
+	return l, nil
 }
 
 // ================================================================= status
@@ -969,9 +1371,14 @@ func (t *tunnel) statusLoop() {
 	os.MkdirAll(filepath.Dir(path), 0755)
 	for {
 		now := time.Now()
-		s := fmt.Sprintf("mode=%s\nlinks=%d\nhealthy=%d\nrx=%d\ntx=%d\ndrops=%d\nreconnects=%d\nstarted=%d\nupdated=%d\n",
-			t.cfg.Mode, t.pool.count(), t.pool.healthyCount(), t.rx.Load(), t.tx.Load(), t.drops.Load(),
-			t.reconnects.Load(), t.started, now.Unix())
+		avgRTT, minRTT, perLink := t.pool.rttStats()
+		rttList := make([]string, len(perLink))
+		for i, ms := range perLink {
+			rttList[i] = strconv.Itoa(ms)
+		}
+		s := fmt.Sprintf("mode=%s\nversion=%s\nlinks=%d\nhealthy=%d\nrtt_ms=%d\nrtt_min_ms=%d\nlinks_rtt_ms=%s\nrx=%d\ntx=%d\ndrops=%d\nreconnects=%d\nstarted=%d\nupdated=%d\n",
+			t.cfg.Mode, version, t.pool.count(), t.pool.healthyCount(), avgRTT, minRTT, strings.Join(rttList, ","),
+			t.rx.Load(), t.tx.Load(), t.drops.Load(), t.reconnects.Load(), t.started, now.Unix())
 		if st := t.sni.Load(); st != nil && st.hours > 0 && len(st.list) > 0 {
 			_, a, b := slotOf(st, now)
 			s += fmt.Sprintf("sni_rotate=%d\nsni_tz=%s\nsni_list=%s\nsni_slot=%s-%s\nsni_next=%d\n", st.hours, st.loc(),
@@ -981,6 +1388,10 @@ func (t *tunnel) statusLoop() {
 		}
 		if t.cfg.Mode == "client" {
 			s += "sni=" + t.activeSNI(now) + "\n"
+			s += "endpoint=" + t.curEndpoint.Load().(string) + "\n"
+			if ov := t.sniOverride.Load(); ov != nil && now.Before(ov.until) {
+				s += "sni_override=" + ov.sni + "\n"
+			}
 		} else {
 			s += "sni_seen=" + t.seenSNI.Load().(string) + "\n"
 		}
@@ -1036,7 +1447,7 @@ func (m *manager) attachListener(t *tunnel) error {
 		if err != nil {
 			return fmt.Errorf("listen %s: %w", t.cfg.Listen, err)
 		}
-		s = &listener{addr: t.cfg.Listen, ln: ln, tunnels: map[string]*tunnel{}}
+		s = &listener{addr: t.cfg.Listen, ln: ln, tunnels: map[string]*tunnel{}, limiter: newHandshakeLimiter()}
 		s.tlsCfg = &tls.Config{GetCertificate: s.getCert, MinVersion: tls.VersionTLS13, NextProtos: []string{"http/1.1"}}
 		m.listeners[t.cfg.Listen] = s
 		go s.serve()
@@ -1183,6 +1594,75 @@ func (m *manager) stopAll() {
 
 // ================================================================= main
 
+// checkCLI validates configs without starting anything (used by Doctor).
+func checkCLI(files []string, dir string) int {
+	paths := append([]string{}, files...)
+	if dir != "" {
+		g, _ := filepath.Glob(filepath.Join(dir, "*.conf"))
+		paths = append(paths, g...)
+	}
+	if len(paths) == 0 {
+		fmt.Println("check: no tunnel configs found")
+		return 1
+	}
+	sort.Strings(paths)
+	bad := 0
+	for _, p := range paths {
+		id := strings.TrimSuffix(filepath.Base(p), ".conf")
+		data, err := os.ReadFile(p)
+		if err != nil {
+			fmt.Printf("tunnel %s: ERROR read: %v\n", id, err)
+			bad++
+			continue
+		}
+		c, err := parseConfig(id, data)
+		if err != nil {
+			fmt.Printf("tunnel %s: ERROR config: %v\n", id, err)
+			bad++
+			continue
+		}
+		problems := []string{}
+		if c.Mode == "server" {
+			if _, err := tls.LoadX509KeyPair(c.Cert, c.Key); err != nil {
+				problems = append(problems, "certificate: "+err.Error())
+			}
+		}
+		if c.Addr == "" {
+			problems = append(problems, "ADDR is empty")
+		}
+		sniPath := filepath.Join(filepath.Dir(p), id+".sni")
+		if data, err := os.ReadFile(sniPath); err == nil && len(data) > 0 {
+			st := parseSNIData(string(data))
+			if st.hours > 0 && len(st.list) == 0 {
+				problems = append(problems, "SNI rotation on but domain list empty")
+			}
+		}
+		state := "enabled"
+		if !c.Enabled {
+			state = "disabled"
+		}
+		if len(problems) > 0 {
+			fmt.Printf("tunnel %s: %s %s, PROBLEMS: %s\n", id, c.Mode, state, strings.Join(problems, "; "))
+			bad++
+		} else {
+			fmt.Printf("tunnel %s: %s %s, config OK (mtu=%d conns=%d auth=%s)\n", id, c.Mode, state, c.MTU, c.Conns, authOrAuto(c.Auth))
+		}
+	}
+	if bad > 0 {
+		fmt.Printf("check: %d problem tunnel(s)\n", bad)
+		return 1
+	}
+	fmt.Println("check: all tunnel configs OK")
+	return 0
+}
+
+func authOrAuto(a string) string {
+	if a == "" {
+		return "auto"
+	}
+	return a
+}
+
 type multiFlag []string
 
 func (f *multiFlag) String() string     { return strings.Join(*f, ",") }
@@ -1199,6 +1679,7 @@ func main() {
 	scanHours := flag.Int("hours", 4, "with -scan -o: switch interval in hours (0 = rotation off)")
 	scanTZ := flag.String("tz", "Asia/Tehran", "with -scan -o: timezone whose midnight starts the slots")
 	slotInfo := flag.String("slots", "", "print the SNI schedule of a rotation file")
+	doCheck := flag.Bool("check", false, "validate tunnel configs (with -dir or -config) and exit")
 	flag.Parse()
 	if *showVer {
 		fmt.Println("gretls", version)
@@ -1209,6 +1690,9 @@ func main() {
 	}
 	if *slotInfo != "" {
 		os.Exit(slotsCLI(*slotInfo))
+	}
+	if *doCheck {
+		os.Exit(checkCLI(files, *dir))
 	}
 	log.SetFlags(0)
 	if len(files) == 0 && *dir == "" {
