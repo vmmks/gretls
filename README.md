@@ -13,7 +13,7 @@ After install: `gretls-menu`  (update later with menu **12**)
 
 ## Reverse mode (recommended — foreign server needs no open tunnel port)
 
-1. Iran: menu **2 → 2** → choose SNI auto-rotate → copy the `gretls://...` token
+1. Iran: menu **2 → 2** → choose SNI rotation (pick by code or auto) → copy the `gretls://...` token
 2. Foreign: menu **1 → 2** → paste the token
 3. Optional: Foreign menu **10** → Firewall lock (only SSH stays open)
 4. Iran Xray outbound address: `172.30.<ID>.2`
@@ -21,14 +21,23 @@ After install: `gretls-menu`  (update later with menu **12**)
 ## Normal mode (Iran connects to Foreign)
 
 1. Foreign: menu **1 → 1** → copy the token
-2. Iran: menu **2 → 1** → paste the token (choose SNI auto-rotate)
+2. Iran: menu **2 → 1** → paste the token (choose SNI rotation: pick by code or auto)
 
-## Features (v1.3)
+## Features (v1.4)
 
-- **SNI auto-rotation**: the Iran server scans popular domains with real TLS handshakes from Iran,
-  keeps the best 6 (rescans every 24h) and switches SNI on fixed Tehran-time slots
-  (e.g. every 4h: 00-04, 04-08, ...); links are renewed make-before-break, no traffic loss.
-  In reverse mode the schedule is pushed to the foreign server inside the tunnel.
+- **SNI rotation, your choice by code**: the Iran server scans popular domains with real
+  TLS handshakes from Iran and shows each one with a **code** and its ping/handshake ms,
+  fastest first. Type the codes you want, in your order — `2 5 7`, `2,5,7`, `1-4 8`,
+  `auto` (best 6) or `all` — and confirm the exact list before it is saved. That
+  **manual list is never overwritten** by the daily rescan. Prefer hands-off? Auto mode
+  keeps the best 6 and rescans every 24h, as before. Either way SNI switches on fixed
+  Tehran-time slots (e.g. every 4h: 00-04, 04-08, ...); links are renewed
+  make-before-break, no traffic loss. In reverse mode the schedule is pushed to the
+  foreign server inside the tunnel.
+  - Edit later on the Iran server: **Edit → 7) SNI rotation** →
+    **1)** replace the whole list by codes, **2)** replace **one** SNI by code
+    (the rest of the list and its order stay untouched), **3)** back to auto,
+    **4)** change interval, **5)** rotation off. Cancelling (`q`) changes nothing.
 - Both servers get the same timezone (Asia/Tehran) and NTP time sync when the token is pasted
 - One service runs all tunnels; changes reload only the affected tunnel
 - 1 foreign : N iran and 1 iran : N foreign (different Tunnel IDs), tunnels can share one port
@@ -62,7 +71,7 @@ Core source: `src/`
 bash build.sh              # vet + tests, cross-compile amd64/arm64, embed into installer, verify
 bash build.sh --skip-tests # same, without the test suite
 bash build.sh --verify-only
-bash build.sh --set-version 1.3.0
+bash build.sh --set-version 1.4.0
 ```
 
 `VERSION` is the single source of truth; `build.sh` syncs it into the core and
@@ -73,4 +82,4 @@ installer, records payload SHA-256 values in the script, keeps
 ## Planned (experimental, needs real-server testing first)
 
 - Stage 6: TUN multi-queue with GSO/GRO offload, and small-packet duplication
-  over two links for lossy paths. Not in v1.3.
+  over two links for lossy paths. Not in v1.4.
