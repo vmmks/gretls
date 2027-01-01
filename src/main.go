@@ -53,7 +53,7 @@ import (
 )
 
 const (
-	version     = "1.3.0"
+	version     = "1.4.0"
 	tunsetiff   = 0x400454ca
 	iffTun      = 0x0001
 	iffNoPi     = 0x1000
@@ -1381,7 +1381,7 @@ func (t *tunnel) statusLoop() {
 			t.rx.Load(), t.tx.Load(), t.drops.Load(), t.reconnects.Load(), t.started, now.Unix())
 		if st := t.sni.Load(); st != nil && st.hours > 0 && len(st.list) > 0 {
 			_, a, b := slotOf(st, now)
-			s += fmt.Sprintf("sni_rotate=%d\nsni_tz=%s\nsni_list=%s\nsni_slot=%s-%s\nsni_next=%d\n", st.hours, st.loc(),
+			s += fmt.Sprintf("sni_rotate=%d\nsni_mode=%s\nsni_tz=%s\nsni_list=%s\nsni_slot=%s-%s\nsni_next=%d\n", st.hours, st.modeOrAuto(), st.loc(),
 				strings.Join(st.list, ","), a.In(st.loc()).Format("15:04"), b.In(st.loc()).Format("15:04"), t.nextSwitch(now).Unix())
 		} else {
 			s += "sni_rotate=0\n"
@@ -1636,6 +1636,9 @@ func checkCLI(files []string, dir string) int {
 			if st.hours > 0 && len(st.list) == 0 {
 				problems = append(problems, "SNI rotation on but domain list empty")
 			}
+			if st.hours > 0 && len(st.list) == 1 {
+				problems = append(problems, "SNI rotation list has only one domain ("+st.modeOrAuto()+" list; choose at least two by code)")
+			}
 		}
 		state := "enabled"
 		if !c.Enabled {
@@ -1673,8 +1676,10 @@ func main() {
 	flag.Var(&files, "config", "tunnel config file (repeatable)")
 	dir := flag.String("dir", "", "directory with tunnel *.conf files (reloaded on SIGHUP)")
 	showVer := flag.Bool("version", false, "print version")
-	doScan := flag.Bool("scan", false, "scan popular SNI domains from this server and print the best")
-	scanN := flag.Int("n", 6, "with -scan: how many domains to keep")
+	doScan := flag.Bool("scan", false, "scan popular SNI domains from this server and print them with codes")
+	scanPick := flag.Bool("pick", false, "with -scan: choose several SNIs yourself by code (manual list)")
+	scanReplaceOne := flag.Bool("replace-one", false, "with -scan: replace exactly one SNI in the current list by code (manual list)")
+	scanN := flag.Int("n", 6, "with -scan: how many domains auto mode keeps (and what 'auto' means when picking)")
 	scanOut := flag.String("o", "", "with -scan: write rotation file (hours + domains)")
 	scanHours := flag.Int("hours", 4, "with -scan -o: switch interval in hours (0 = rotation off)")
 	scanTZ := flag.String("tz", "Asia/Tehran", "with -scan -o: timezone whose midnight starts the slots")
@@ -1686,7 +1691,18 @@ func main() {
 		return
 	}
 	if *doScan {
-		os.Exit(scanCLI(*scanN, *scanOut, *scanHours, *scanTZ))
+		mode := "auto"
+		if *scanPick && *scanReplaceOne {
+			fmt.Fprintln(os.Stderr, "-pick and -replace-one cannot be used together")
+			os.Exit(2)
+		}
+		if *scanPick {
+			mode = "pick"
+		}
+		if *scanReplaceOne {
+			mode = "replace-one"
+		}
+		os.Exit(scanCLIMode(*scanN, *scanOut, *scanHours, *scanTZ, mode, os.Stdin, os.Stdout))
 	}
 	if *slotInfo != "" {
 		os.Exit(slotsCLI(*slotInfo))

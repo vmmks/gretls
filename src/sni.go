@@ -9,13 +9,18 @@ package main
 // links are renewed make-before-break (staggered) with the new SNI - no gap in traffic.
 //
 // The Iran side scans which popular domains work from Iran (real TLS handshake with
-// certificate validation, so filtered/hijacked domains fail) every 24h and keeps the
-// fastest N. If the Iran side is the listener (reverse mode) it pushes the list to the
-// foreign client over the tunnel as a control frame: "SNIROT <hours> <a,b,c>".
+// certificate validation, so filtered/hijacked domains fail). In auto mode it keeps
+// the fastest N and rescans every 24h. In manual mode the scan result is shown as a
+// numbered list (code + handshake ms) and the operator picks the domains and their
+// order by code; a manual list is never overwritten by the daily rescan. If the Iran
+// side is the listener (reverse mode) it pushes the list to the foreign client over
+// the tunnel as a control frame: "SNIROT <hours> <a,b,c> <tz> <mode>".
 
 import (
+	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"regexp"
@@ -35,6 +40,15 @@ type sniState struct {
 	hours int
 	list  []string
 	tz    string // slots start at local midnight in this timezone: 00-04, 04-08, ...
+	mode  string // "auto" (daily rescan may replace the list) or "manual" (operator-picked, never overwritten)
+}
+
+// modeOrAuto normalizes the mode: old rotation files have no mode line and are auto.
+func (st *sniState) modeOrAuto() string {
+	if st != nil && st.mode == "manual" {
+		return "manual"
+	}
+	return "auto"
 }
 
 func (st *sniState) loc() *time.Location {
@@ -51,7 +65,7 @@ func (a *sniState) equal(b *sniState) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	if a.hours != b.hours || a.tz != b.tz || len(a.list) != len(b.list) {
+	if a.hours != b.hours || a.tz != b.tz || a.modeOrAuto() != b.modeOrAuto() || len(a.list) != len(b.list) {
 		return false
 	}
 	for i := range a.list {
@@ -79,6 +93,12 @@ func parseSNIData(data string) *sniState {
 			st.tz = strings.TrimPrefix(ln, "tz=")
 			continue
 		}
+		if strings.HasPrefix(ln, "mode=") {
+			if m := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(ln, "mode="))); m == "manual" || m == "auto" {
+				st.mode = m
+			}
+			continue
+		}
 		if hostRe.MatchString(ln) && strings.Contains(ln, ".") {
 			st.list = append(st.list, strings.ToLower(ln))
 		}
@@ -86,12 +106,23 @@ func parseSNIData(data string) *sniState {
 	if st.hours < 0 {
 		st.hours = 0
 	}
+	// A domain listed twice would just take two slots; keep the first occurrence.
+	seen := map[string]bool{}
+	list := st.list[:0]
+	for _, h := range st.list {
+		if !seen[h] {
+			seen[h] = true
+			list = append(list, h)
+		}
+	}
+	st.list = list
 	return st
 }
 
 func (st *sniState) encode() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "hours=%d\n", st.hours)
+	fmt.Fprintf(&b, "mode=%s\n", st.modeOrAuto())
 	if st.tz != "" {
 		fmt.Fprintf(&b, "tz=%s\n", st.tz)
 	}
@@ -134,7 +165,7 @@ func (t *tunnel) setSNIState(st *sniState, source string) {
 	}
 	t.sni.Store(st)
 	if st.hours > 0 && len(st.list) > 0 {
-		t.logf("SNI rotation (%s): every %dh (%s time) over %d domains: %s", source, st.hours, st.loc(), len(st.list), strings.Join(st.list, ", "))
+		t.logf("SNI rotation (%s, %s list): every %dh (%s time) over %d domains: %s", source, st.modeOrAuto(), st.hours, st.loc(), len(st.list), strings.Join(st.list, ", "))
 	} else {
 		t.logf("SNI rotation off (%s)", source)
 	}
@@ -241,7 +272,9 @@ func (t *tunnel) sniControlMsg() string {
 	if st.hours <= 0 || len(st.list) == 0 {
 		return "SNIROT 0"
 	}
-	return fmt.Sprintf("SNIROT %d %s %s", st.hours, strings.Join(st.list, ","), st.loc())
+	// The trailing mode field is ignored by older peers; newer ones keep it so the
+	// foreign side can show whether the list is manual or auto.
+	return fmt.Sprintf("SNIROT %d %s %s %s", st.hours, strings.Join(st.list, ","), st.loc(), st.modeOrAuto())
 }
 
 func (t *tunnel) broadcastSNI() {
@@ -293,6 +326,9 @@ func (t *tunnel) handleControl(l *link, msg string) {
 			if _, err := time.LoadLocation(f[3]); err == nil {
 				st.tz = f[3]
 			}
+		}
+		if len(f) > 4 && (f[4] == "manual" || f[4] == "auto") {
+			st.mode = f[4]
 		}
 	}
 	if st.hours <= 0 || len(st.list) == 0 {
@@ -399,7 +435,18 @@ func (t *tunnel) scanLoop() {
 	}
 }
 
+func (t *tunnel) manualSNIList() bool {
+	st := t.sni.Load()
+	return st != nil && st.modeOrAuto() == "manual" && len(st.list) > 0
+}
+
 func (t *tunnel) scanOnce() {
+	// A manual list is the operator's choice: the daily rescan must never
+	// replace it. It only runs again if the operator switches back to auto.
+	if t.manualSNIList() {
+		t.logf("SNI list is manual (%d domains) - daily auto-rescan skipped, list kept", len(t.sni.Load().list))
+		return
+	}
 	ctx, cancel := context.WithTimeout(t.ctx, 60*time.Second)
 	defer cancel()
 	list := bestN(scanSNIs(ctx, sniCandidates), 6)
@@ -407,44 +454,113 @@ func (t *tunnel) scanOnce() {
 		t.logf("SNI scan found only %d working domains - keeping the previous list", len(list))
 		return
 	}
-	st := &sniState{hours: t.cfg.SNIHours, list: list, tz: t.cfg.SNITZ}
+	if t.manualSNIList() { // switched to manual while this scan was running
+		t.logf("SNI list became manual during scan - scan result discarded, manual list kept")
+		return
+	}
+	st := &sniState{hours: t.cfg.SNIHours, list: list, tz: t.cfg.SNITZ, mode: "auto"}
 	t.saveSNIFile(st)
 	t.setSNIState(st, "scan")
 }
 
+// scanCLI is the auto scan: keep the best n, rescan daily.
 func scanCLI(n int, out string, hours int, tz string) int {
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	fmt.Printf("Scanning %d popular domains (real TLS handshake from this server)...\n", len(sniCandidates))
-	res := scanSNIs(ctx, sniCandidates)
-	best := bestN(res, n)
-	pick := map[string]bool{}
-	for _, h := range best {
-		pick[h] = true
+	return scanCLIMode(n, out, hours, tz, "auto", os.Stdin, os.Stdout)
+}
+
+// scanCLIMode runs one scan in one of three modes:
+//
+//	auto         keep the best n automatically (daily rescan stays on)
+//	pick         show coded results; the operator chooses several SNIs by code
+//	replace-one  show the current list, then coded results; the operator
+//	             replaces exactly one entry by code, the rest is untouched
+//
+// pick and replace-one save a manual list, which the daily rescan never
+// overwrites. Exit codes: 0 saved, 1 scan/write failure, 2 cancelled with
+// no change (the previous list, if any, is left exactly as it was).
+func scanCLIMode(n int, out string, hours int, tz string, mode string, in io.Reader, w io.Writer) int {
+	if n < 2 {
+		n = 2
 	}
-	for _, r := range res {
-		switch {
-		case pick[r.host]:
-			fmt.Printf("  [PICK] %5d ms  %s\n", r.rtt.Milliseconds(), r.host)
-		case r.err == nil:
-			fmt.Printf("  [ ok ] %5d ms  %s\n", r.rtt.Milliseconds(), r.host)
-		default:
-			fmt.Printf("  [fail]           %s\n", r.host)
+	var current []string
+	if out != "" {
+		if data, err := os.ReadFile(out); err == nil {
+			if st := parseSNIData(string(data)); st.hours > 0 {
+				current = st.list
+			}
 		}
 	}
-	if len(best) < 2 {
-		fmt.Printf("Only %d working domains found.\n", len(best))
-		return 1
-	}
-	if out != "" {
-		st := &sniState{hours: hours, list: best, tz: tz}
-		tmp := out + ".tmp"
-		if err := os.WriteFile(tmp, []byte(st.encode()), 0600); err != nil {
-			fmt.Println("write:", err)
+	reader := bufio.NewReader(in)
+	slot := -1
+	if mode == "replace-one" {
+		if len(current) == 0 {
+			fmt.Fprintln(w, "No current rotation list to edit. Choose a whole list first (scan + codes).")
 			return 1
 		}
-		os.Rename(tmp, out)
-		fmt.Printf("Saved %d domains, switching every %d hours.\n", len(best), hours)
+		s, err := promptCurrentSlot(reader, w, current)
+		if err != nil {
+			fmt.Fprintln(w, "Cancelled - nothing changed.")
+			return 2
+		}
+		slot = s
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	fmt.Fprintf(w, "Scanning %d popular domains (real TLS handshake from this server)...\n", len(sniCandidates))
+	res := scanSNIs(ctx, sniCandidates)
+	best := bestN(res, n)
+	if len(best) < 2 {
+		printScanResults(w, res, current, nil)
+		fmt.Fprintf(w, "Only %d working domains found - nothing changed.\n", len(best))
+		return 1
+	}
+
+	var list []string
+	stateMode := "auto"
+	switch mode {
+	case "pick":
+		printScanResults(w, res, current, nil)
+		picked, err := promptCodeSelection(reader, w, res, n)
+		if err != nil {
+			fmt.Fprintln(w, "Cancelled - nothing changed.")
+			return 2
+		}
+		list, stateMode = picked, "manual"
+	case "replace-one":
+		printScanResults(w, res, current, nil)
+		host, err := promptReplacementCode(reader, w, res, current, slot)
+		if err != nil {
+			fmt.Fprintln(w, "Cancelled - nothing changed.")
+			return 2
+		}
+		list = append([]string(nil), current...)
+		list[slot] = host
+		stateMode = "manual"
+	default: // auto
+		printScanResults(w, res, current, best)
+		list = best
+	}
+
+	if out == "" {
+		fmt.Fprintf(w, "Selected (%s): %s\n", stateMode, strings.Join(list, ", "))
+		return 0
+	}
+	st := &sniState{hours: hours, list: list, tz: tz, mode: stateMode}
+	tmp := out + ".tmp"
+	if err := os.WriteFile(tmp, []byte(st.encode()), 0600); err != nil {
+		fmt.Fprintln(w, "write:", err)
+		return 1
+	}
+	if err := os.Rename(tmp, out); err != nil {
+		fmt.Fprintln(w, "write:", err)
+		return 1
+	}
+	if stateMode == "manual" {
+		fmt.Fprintf(w, "Saved your manual list: %d SNIs, switching every %d hours.\n", len(list), hours)
+		fmt.Fprintln(w, "Daily auto-rescan will NOT overwrite this list. Edit it any time from Edit -> SNI rotation.")
+	} else {
+		fmt.Fprintf(w, "Saved %d domains (auto), switching every %d hours. Daily rescan stays on.\n", len(list), hours)
 	}
 	return 0
 }
@@ -465,7 +581,13 @@ func slotsCLI(path string) int {
 	now := time.Now()
 	lt := now.In(loc)
 	day := time.Date(lt.Year(), lt.Month(), lt.Day(), 0, 0, 0, 0, loc)
-	fmt.Printf("Schedule for today (%s time, every %dh):\n", loc, st.hours)
+	if st.modeOrAuto() == "manual" {
+		fmt.Printf("Mode: MANUAL list (chosen by you, %d SNIs) - daily auto-rescan will not overwrite it.\n", len(st.list))
+	} else {
+		fmt.Printf("Mode: AUTO list (best %d, rescanned daily).\n", len(st.list))
+	}
+	printCurrentSNIList(os.Stdout, st.list)
+	fmt.Printf("\nSchedule for today (%s time, every %dh):\n", loc, st.hours)
 	for at := day; at.Before(day.AddDate(0, 0, 1)); {
 		n, a, b := slotOf(st, at)
 		mark := "  "

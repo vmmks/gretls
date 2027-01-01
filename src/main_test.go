@@ -583,7 +583,7 @@ func TestSNIScanner(t *testing.T) {
 	tt := newTunnel(c, "h")
 	tt.scanOnce()
 	data, _ := os.ReadFile(c.SNIFile)
-	if !strings.HasPrefix(string(data), "hours=3\n") || strings.Count(string(data), "\n") != 7 {
+	if !strings.HasPrefix(string(data), "hours=3\nmode=auto\n") || strings.Count(string(data), "\n") != 8 {
 		t.Fatalf("bad sni file: %q", data)
 	}
 	t.Logf("picked: %v", best)
